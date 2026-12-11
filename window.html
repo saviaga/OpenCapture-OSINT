@@ -63,7 +63,7 @@
           Request access to this site (Next mode only, so the crawl survives page reloads)</label>
       </div>
       <div class="row">
-        <label class="check"><input id="chkAutoRevoke" type="checkbox"> Auto-revoke site access when the crawl finishes</label>
+        <label class="check"><input id="chkAutoRevoke" type="checkbox" checked> Auto-revoke site access when the crawl finishes</label>
         <button id="btnRevoke" type="button" disabled>Revoke site access</button>
         <span id="accessInfo" class="info"></span>
       </div>
@@ -71,6 +71,14 @@
         <label class="grow">Case note
           <input id="caseNote" type="text" maxlength="2000" placeholder="Case ID / reason for collection (saved in the collection log)">
         </label>
+      </div>
+      <div class="row fields">
+        <label>Dedupe by
+          <select id="dedupeBy">
+            <option value="">All stable columns (exclude toggled)</option>
+          </select>
+        </label>
+        <span class="info">Per-column &ldquo;exclude from dedupe&rdquo; toggles mark live counters. Or pick one key column (e.g. permalink).</span>
       </div>
     </section>
 
@@ -86,7 +94,7 @@
       <div class="stats">
         <span>Rows: <b id="statRows">0</b></span>
         <span>Pages: <b id="statPages">0</b></span>
-        <span>Duplicates skipped: <b id="statDupes">0</b></span>
+        <span>Re-sightings: <b id="statDupes">0</b></span>
         <span>Stop reason: <b id="statStop">&ndash;</b></span>
       </div>
     </section>

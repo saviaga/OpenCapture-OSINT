@@ -1,23 +1,24 @@
 # OpenCapture-OSINT
 
-A private, local-only Chrome extension (Manifest V3) for extracting tables, result lists, post feeds and card grids from web pages. Built for OSINT researchers and investigators as a replacement for Instant Data Scraper.
+A private, local-only Chrome extension (Manifest V3) for extracting tables, result lists, post feeds and card grids from web pages. Built for OSINT researchers and investigators.
 
 - Plain vanilla JavaScript, HTML and CSS. No frameworks, bundlers, minification, third-party libraries or remote code.
-- **Zero network requests.** The extension CSP forbids them and the code never uses `fetch`, `XMLHttpRequest`, `WebSocket` or `sendBeacon`.
-- **Nothing is persisted.** Scraped data lives in the capture window's memory until you export it. There is no `chrome.storage`, `localStorage` or `IndexedDB` use.
-- **Provenance built in.** Every row carries `source_url`, `collected_at_utc` and `page`. Every CSV/JSON export is paired with a `_log.json` collection log containing the SHA-256 of the exported file.
+- **The extension makes zero network requests.** Its CSP sets `connect-src 'none'`, and the code never uses `fetch`, `XMLHttpRequest`, `WebSocket` or `sendBeacon`. The browser and the target page still make their own normal requests.
+- **Nothing is persisted.** Scraped data lives in the capture window's memory until you export it. There is no `chrome.storage`, `localStorage` or `IndexedDB` use for page data.
+- **Provenance built in.** Every row carries `source_url`, `collected_at_utc` and `page`. Every CSV/JSON export is paired with a `<name>.<ext>.log.json` collection log containing the SHA-256 of the exported file.
 
-See [SECURITY.md](SECURITY.md) for the threat model.
+See [SECURITY.md](SECURITY.md) for the threat model and [LICENSE](LICENSE) (MIT).
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `manifest.json` | MV3 manifest: permissions, CSP |
-| `background.js` | Service worker: opens the window, relays messages to the tab, re-injects after navigation |
+| `background.js` | Service worker: opens the window, assists injection/focus, best-effort re-inject after navigation |
 | `content.js` | Runs in the page (isolated world): detection, red outline, Next picker, extraction, scrolling |
-| `window.html` / `window.js` / `window.css` | The capture window: preview, column controls, crawl control, exports |
+| `window.html` / `window.js` / `window.css` | The capture window: preview, column controls, crawl control, exports (talks to the tab directly) |
 | `icons/` | Toolbar icons |
+| `tests/` | Node unit tests for CSV neutralization, dedupe, hashing, log schema |
 
 ## Install (unpacked)
 
@@ -33,23 +34,25 @@ After editing any file, click the reload icon on the extension's card in `chrome
 
 | Permission | Why it is needed | What it does **not** allow |
 |---|---|---|
-| `activeTab` | When you click the toolbar icon, Chrome grants the extension temporary access to **that one tab** so it can read it. | No access to other tabs or to sites you have not clicked on. Access is dropped when the tab is closed or goes to another origin. |
+| `activeTab` | When you click the toolbar icon, Chrome grants the extension temporary access to **that one tab** so it can read it. | No access to other tabs or to sites you have not clicked on. |
 | `scripting` | Lets the extension inject `content.js` into the tab you activated (or one you granted site access for). | Nothing is injected automatically. There are no `content_scripts` in the manifest. |
-| `optional_host_permissions` (`https://*/*`, `http://*/*`) | **Not granted at install.** Only used if you tick "Request access to this site" and start a Next-button crawl. Chrome then asks you to approve **one origin** (for example `https://example.com/*`). This lets the extension re-attach to the page after each full page reload. | No blanket access. The extension asks for one origin at a time and drops any other origin it was previously granted. You can revoke it at any time with **Revoke site access**, or auto-revoke when the crawl finishes. |
+| `optional_host_permissions` (`https://*/*`, `http://*/*`) | **Not granted at install.** Only used if you tick "Request access to this site" and start a Next-button crawl. Chrome then asks you to approve **one origin** (for example `https://example.com/*`). This lets the extension re-attach to the page after each full page reload. | No blanket access. The extension asks for one origin at a time and drops any other origin it was previously granted (with a warning if another capture window is open). You can revoke it at any time with **Revoke site access**, or auto-revoke when the crawl finishes (on by default). |
 
 The extension does **not** request `tabs`, `storage`, `downloads`, `clipboardRead`, `webRequest`, `cookies`, `history` or any always-on host access. Exports use a Blob and a normal browser download, so `downloads` is not needed.
+
+`activeTab` alone is enough for same-origin work in the current tab. A full navigation that changes the document can drop that temporary grant; for multi-page Next crawls, grant the optional origin so re-injection keeps working after reloads.
 
 ## Using it
 
 1. **Detect.** On open, the extension scores every repeating structure on the page and outlines the best one in **red** (`2px solid red`). Click **Try another table** to cycle through the ranked candidates. The window shows a live preview of that candidate's rows.
-2. **Tidy columns.** Rename a column by editing its name box. Delete one with its **Delete** button. Each column shows its fill rate (% non-empty). All values are displayed as plain text.
+2. **Tidy columns.** Rename a column by editing its name box. Delete one with its **Delete** button. Tick **exclude from dedupe** for live counters / relative timestamps. Each column shows its fill rate (% non-empty). All values are displayed as plain text.
 3. **Choose pagination.**
    - **Next button**: click **Auto-detect Next**, or **Pick Next button** to choose it yourself (hover highlights blue, click selects, `Esc` cancels).
    - **Infinite scroll down**: scrolls the page (or the scrollable container holding the data) down and waits for new DOM nodes.
    - **Infinite scroll up**: scrolls up, for feeds that load older items at the top such as `t.me/s/<channel>`.
-4. **Set crawl controls.** Defaults: random delay 1.5–3.0 s between pages, max 50 pages, stop after 3 consecutive pages with no new rows. Add a **case note**.
+4. **Set crawl controls.** Defaults: random delay 1.5–3.0 s between pages, max 50 pages, stop after 3 consecutive pages with no new rows. Optionally set **Dedupe by** to a single column (for example a permalink). Add a **case note**.
 5. **Start crawl** (or **Extract this page only**). Stop at any time with **Stop**. The exact stop reason is recorded.
-6. **Export.** CSV (UTF-8 with BOM), JSON, or copy to clipboard. CSV and JSON exports also save `<name>_log.json`.
+6. **Export.** CSV (UTF-8 with BOM), JSON, or copy to clipboard. CSV and JSON exports also save `<name>.<ext>.log.json`.
 
 ### X (Twitter) timelines
 
@@ -57,78 +60,63 @@ On `x.com` / `twitter.com` the extension recognizes posts (`article[data-testid=
 
 ### Deduplication
 
-Rows are deduplicated by a fingerprint of the extracted content columns only. `source_url`, `collected_at_utc` and `page` are excluded, so the same item seen on two pages is kept once (the first sighting wins).
+Rows are deduplicated against **earlier pages / scroll steps only**. Identical rows that appear twice on the *same* page are kept. By default the fingerprint covers all non-empty content columns except those marked **exclude from dedupe** (or adapter-marked volatile fields such as X engagement counts). `source_url`, `collected_at_utc` and `page` are never part of the fingerprint. You can instead **Dedupe by** a single column (permalink / id). Re-sightings are counted in the UI and recorded in the collection log.
 
 ### CSV safety
 
-Cells whose first non-whitespace character is `=`, `+`, `-` or `@`, or that start with a tab or carriage return, get a leading `'` so spreadsheets cannot run them as formulas. This also applies to header names and the clipboard copy. Every CSV field is quoted per RFC 4180 and lines end in CRLF. The JSON export keeps raw values. Note that legitimate negative numbers like `-5` also get the `'` prefix.
+Cells whose first character is tab or CR, or whose first non-whitespace character is `=`, `+`, `-` or `@`, get a leading `'` so spreadsheets cannot run them as formulas. Strict plain numbers such as `-5` or `+1,234.5%` are exempt. Leading whitespace before a formula marker and newline-then-`=` values are still neutralized. This also applies to header names and the clipboard copy. Every CSV field is quoted per RFC 4180 and lines end in CRLF. The JSON export keeps raw values. The companion log records `csv_neutralized_cells`.
 
-### Collection log (`<name>_log.json`)
+### Collection log (`<name>.<ext>.log.json`)
 
-Contains `tool_name`, `tool_version`, `start_url`, `case_note`, `crawl_settings`, `pages_visited` (URL, row count, new-row count, UTC timestamp for each page), `total_rows_exported`, `stop_reason`, and the SHA-256 of the exact exported file bytes (the CSV hash includes the UTF-8 BOM). To verify: `shasum -a 256 yourfile.csv`.
+Contains `tool_name`, `tool_version`, `start_url`, `case_note`, `crawl_settings` (including dedupe configuration), `pages_visited` (URL, row count, new-row count, UTC timestamp for each page), `total_rows_exported`, `stop_reason`, `dedupe` (`rule`, `excluded_columns`, `re_sightings`), `csv_neutralized_cells`, and the SHA-256 of the exact exported file bytes (the CSV hash includes the UTF-8 BOM).
 
 Chrome may ask once to "allow multiple downloads" because each export saves two files. Allow it.
+
+### Chain-of-custody verification
+
+1. Hash the export: `shasum -a 256 yourfile.csv` (or `.json`) and compare to `exported_file.sha256` in the companion log.
+2. Hash the companion log itself into your case notes (`shasum -a 256 yourfile.csv.log.json`). The log is **not** cryptographically signed.
+3. Treat `log_generated_utc` / `collected_at_utc` as **local clock** timestamps from the researcher's machine.
+4. JSON is the unmodified capture. CSV may contain leading `'` neutralization; do not expect CSV cell text to byte-match JSON values for formula-like fields.
+
+## OPSEC Boundaries
+
+OpenCapture-OSINT keeps scraped data local to the capture window, but **the target site still sees you**:
+
+- Your IP address, TLS fingerprint and normal browser traffic.
+- Cookies, login state and any account you are using on that site.
+- DOM mutations from the extension (red/green outlines), `scrollIntoView`, and a regular scroll/click cadence during crawls.
+
+Recommendations:
+
+- Use a **dedicated browser profile** (or sock puppet account) for collection work.
+- Use a **VPN or proxy** appropriate to your case and legal context.
+- Be aware that **clipboard cloud-sync** (OS or password-manager features) can upload anything you copy from the preview or **Copy to clipboard**.
 
 ## Limits to know about
 
 - Closing the capture window **discards all data** that you have not exported. The window warns you first.
-- Without site access, Next-button crawling only works while Chrome keeps the `activeTab` grant (same origin, same tab). If the page reloads and access is lost, the crawl stops with the reason "Lost access to the page after navigation".
-- In scroll modes each step re-extracts the whole list (duplicates are dropped), so very long feeds get slower as they grow.
+- Without site access, Next-button crawling only works while Chrome keeps the temporary `activeTab` grant for that tab. If a full reload drops access, the crawl stops with "Lost access to the page after navigation".
+- Opening a second capture window and granting a different origin can revoke the first window's origin (one origin at a time). The UI warns before doing that.
+- In scroll modes each step re-extracts the whole list (re-sightings are dropped against earlier steps), so very long feeds get slower as they grow.
 - Only `http(s)` pages are supported. Chrome blocks extensions on `chrome://` pages and the Web Store.
 - Link and image URLs are limited to `http`, `https`, `mailto` and `tel`. `javascript:` and `data:` URLs are dropped.
 - Keep the crawl polite. The delay floor is 0.5 s, and you are responsible for complying with site terms and applicable law.
 
-## Manual test checklist
+## Verification
 
-Load the extension, then work through these. Suggested public test sites are noted. Their layout may change.
+Verified locally (2026-12-11):
 
-**Basics**
-- [ ] `chrome://extensions` shows no errors for the extension. The permissions list shows only "activeTab" and "scripting".
-- [ ] On `https://quotes.toscrape.com/`, clicking the icon opens the window and outlines a red box on the page.
-- [ ] **Try another table** moves the outline to a different structure and the preview changes.
-- [ ] On `https://www.w3schools.com/html/html_tables.asp` (or any page with a `<table>`), a table candidate appears and its column names come from the header.
-- [ ] Rename a column and delete a column. The preview and the export both reflect the change.
-- [ ] Fill-rate percentages appear under each column header.
-- [ ] A page with no repeating structure shows "No repeating structure found".
+- Unit tests in `tests/unit.mjs` cover CSV neutralization (including plain-number exemption), same-page vs cross-page dedupe, canonical JSON fingerprints (no control-char join), C0 stripping in `collapse`, SHA-256 of CSV bytes including UTF-8 BOM, and companion log schema fields (`dedupe`, `re_sightings`, `csv_neutralized_cells`, `<base>.<ext>.log.json` naming).
+- Privacy greps: no `fetch` / `XMLHttpRequest` / `WebSocket` / `sendBeacon` in extension JS; no `innerHTML` assignment of scraped data in `window.js`; CSP includes `connect-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`.
+- Content-script guard uses `=== true` (DOM-clobber resistant). Next auto-detect skips controls inside list *items*, not the whole container. Capture window talks to the tab directly with one retry on channel close for idempotent commands.
 
-**Mode 1: Next button** (`https://quotes.toscrape.com/` or `https://books.toscrape.com/`)
-- [ ] **Auto-detect Next** outlines the "Next →" link in green.
-- [ ] **Pick Next button**: hovering shows a blue dashed outline, clicking selects without navigating, `Esc` cancels.
-- [ ] Tick "Request access to this site", set max pages to 5, **Start crawl**. Chrome asks for access to one origin. Approve it.
-- [ ] The page count rises, the status shows the delay between pages, and rows from 5 pages are collected with `page` = 1..5.
-- [ ] Stop reason reads "Max pages reached (5)". Run again with max pages 100 on the last page of results: it stops with "Next control is disabled" or "No Next control found".
-- [ ] Deny the access prompt and crawl: it either continues (same origin) or stops with a clear "Lost access" reason. It never hangs.
-- [ ] **Revoke site access** greys out. `chrome://extensions` → Details → Site access shows no granted site. Repeat with "Auto-revoke" ticked.
-
-**Mode 2: Infinite scroll down** (`https://quotes.toscrape.com/scroll`)
-- [ ] Select "Infinite scroll down", **Start crawl**. The page scrolls, new quotes load, row count grows.
-- [ ] It stops after 3 consecutive pages with no new rows. The stop reason says so.
-- [ ] Press **Stop** mid-crawl: the stop reason is "Stopped by user".
-
-**Mode 3: Infinite scroll up** (`https://t.me/s/telegram` or any public channel's `t.me/s/<channel>` page)
-- [ ] Select "Infinite scroll up", **Start crawl**. The page scrolls to the top and older posts appear above. Rows grow with older posts.
-- [ ] Message text, links and `time` datetimes land in separate columns.
-
-**Delays and limits**
-- [ ] Set min 1.5 / max 3.0 and watch the status: each wait is a different value in that range.
-- [ ] Setting max pages to 1 or using **Extract this page only** collects a single page.
-
-**Exports and provenance**
-- [ ] **Export CSV** saves `<name>.csv` and `<name>_log.json`. The CSV opens in a spreadsheet with correct accents (BOM).
-- [ ] `shasum -a 256 <name>.csv` equals `exported_file.sha256` in the log. Same for JSON.
-- [ ] The log has the case note, crawl settings, `pages_visited` entries, `total_rows_exported` and `stop_reason`.
-- [ ] Every row has `source_url`, `collected_at_utc` (ISO-8601 ending in `Z`) and `page` (integer from 1).
-- [ ] **Copy to clipboard** pastes as tab-separated columns.
-- [ ] Formula test: on a local HTML page containing a cell with `=HYPERLINK("http://x","y")`, the CSV shows `'=HYPERLINK(...)` and Excel/Sheets shows it as text.
-- [ ] XSS test: a local page containing `<img src=x onerror=alert(1)>` as cell text shows that literal text in the preview and no alert fires.
-- [ ] Closing the window with unexported data shows a warning. Reopening the window shows no old data.
-
-**Network / storage audit**
-- [ ] `chrome://extensions` → Inspect views → service worker → Network tab: no requests at all, before, during or after a crawl.
-- [ ] Same check in the capture window's DevTools (right-click → Inspect). Application tab shows no Local Storage, IndexedDB or extension storage entries.
+Run tests: `node tests/unit.mjs`
 
 ## Troubleshooting
 
 - **"Could not attach to the page"**: reload the target page, then click the icon again.
 - **Nothing detected**: the page may render inside an iframe. Open the frame's own URL in a tab and capture that.
 - **Downloads blocked**: allow "multiple downloads" for the extension when Chrome asks.
+- **Pagination stops after page 1**: use Auto-detect Next again after updating; pagers inside the list container (quotes.toscrape, HN) are supported. Or **Pick Next button**.
+- **Too many rows on live feeds**: mark volatile columns with **exclude from dedupe**, or set **Dedupe by** to a stable permalink/id column.

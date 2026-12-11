@@ -8,6 +8,10 @@
  *
  * Every scraped value is untrusted (it comes from a hostile page). It is only
  * ever rendered with textContent / element.value, never innerHTML.
+ *
+ * Crawl commands go directly to the target tab via chrome.tabs.sendMessage
+ * (and chrome.scripting.executeScript for re-injection). The background worker
+ * is not on the hot path, so a service-worker sleep mid-crawl cannot abort it.
  */
 'use strict';
 
@@ -15,6 +19,9 @@ const TOOL_NAME = 'OpenCapture-OSINT';
 const TOOL_VERSION = chrome.runtime.getManifest().version;
 const RESERVED_NAMES = new Set(['source_url', 'collected_at_utc', 'page']);
 const PREVIEW_ROWS = 200;
+const IDEMPOTENT_COMMANDS = new Set(['status', 'extract', 'scroll-step']);
+const CHANNEL_CLOSED_RE =
+  /Receiving end does not exist|Could not establish connection|message channel closed|The message port closed/i;
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -23,7 +30,7 @@ const el = {
   nextInfo: $('nextInfo'), nextControls: $('nextControls'),
   minDelay: $('minDelay'), maxDelay: $('maxDelay'), maxPages: $('maxPages'), emptyStop: $('emptyStop'),
   scrollWait: $('scrollWait'), scrollStyle: $('scrollStyle'), chkAccess: $('chkAccess'), chkAutoRevoke: $('chkAutoRevoke'),
-  btnRevoke: $('btnRevoke'), accessInfo: $('accessInfo'), caseNote: $('caseNote'),
+  btnRevoke: $('btnRevoke'), accessInfo: $('accessInfo'), caseNote: $('caseNote'), dedupeBy: $('dedupeBy'),
   btnOnce: $('btnOnce'), btnStart: $('btnStart'), btnStop: $('btnStop'), status: $('status'),
   statRows: $('statRows'), statPages: $('statPages'), statDupes: $('statDupes'), statStop: $('statStop'),
   fileName: $('fileName'), btnCsv: $('btnCsv'), btnJson: $('btnJson'), btnCopy: $('btnCopy'), btnClear: $('btnClear'),
@@ -44,16 +51,18 @@ const state = {
   columns: [],            // [{key, kind, name}]  user-visible columns, in order
   deletedKeys: new Set(), // keys the user deleted (ignored in later pages)
   kindCounters: {},       // for text_1, link_2 ... naming
-  volatileKeys: new Set(),// columns excluded from the dedupe fingerprint (like counts etc.)
+  volatileKeys: new Set(),// columns excluded from the dedupe fingerprint (live counters)
+  dedupeByKey: '',        // when set, fingerprint uses only this column
   rows: [],               // [{vals:{key:value}, source_url, collected_at_utc, page}]
-  seen: new Set(),        // content fingerprints (dedupe)
-  dupes: 0,
+  seen: new Set(),        // content fingerprints from earlier pages/steps (dedupe)
+  dupes: 0,               // re-sightings skipped against earlier pages/steps
   pages: [],              // pages_visited for the collection log
   pageCounter: 0,
   startUrl: '',
   stopReason: '',
   isPreview: false,       // true while rows are just the auto-preview of page 1
   dirty: false,           // unexported data exists
+  csvNeutralizedCells: 0, // cells that received a leading ' on the last CSV/TSV build
 
   sig: null,              // signature of the chosen repeating structure
   candidateKind: '',
@@ -82,53 +91,102 @@ function setStatus(text, isError) {
   el.status.classList.toggle('error', !!isError);
 }
 
-/** 106-bit-ish non-cryptographic fingerprint: two seeded cyrb53 hashes. Used only for dedupe. */
-function cyrb53(str, seed) {
-  let h1 = 0xdeadbeef ^ seed;
-  let h2 = 0x41c6ce57 ^ seed;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
-  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
-  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
-}
-
 /**
  * Stable fingerprint of a row's CONTENT columns only (the provenance columns
  * source_url / collected_at_utc / page are never part of `vals`).
+ * Canonical JSON is stored directly in a Set (no control-char join / hash).
  * Returns '' for an empty row.
  */
 function fingerprint(vals) {
-  const keys = Object.keys(vals).filter((k) => vals[k] !== '' && !state.volatileKeys.has(k)).sort();
+  if (state.dedupeByKey) {
+    const v = vals[state.dedupeByKey];
+    if (v === '' || v == null) return '';
+    return JSON.stringify({ [state.dedupeByKey]: v });
+  }
+  const keys = Object.keys(vals)
+    .filter((k) => vals[k] !== '' && !state.volatileKeys.has(k))
+    .sort();
   if (!keys.length) return '';
-  const canonical = keys.map((k) => k + '\u0001' + vals[k]).join('\u0002');
-  return cyrb53(canonical, 0x1a2b).toString(16) + cyrb53(canonical, 0x9c3d).toString(16) + canonical.length.toString(16);
+  const obj = {};
+  for (const k of keys) obj[k] = vals[k];
+  return JSON.stringify(obj);
+}
+
+function dedupeExcludedColumns() {
+  return state.columns
+    .filter((c) => state.volatileKeys.has(c.key))
+    .map((c) => c.name);
+}
+
+function dedupeRule() {
+  if (state.dedupeByKey) {
+    const col = state.columns.find((c) => c.key === state.dedupeByKey);
+    return {
+      mode: 'column',
+      column_key: state.dedupeByKey,
+      column_name: col ? col.name : state.dedupeByKey,
+      scope: 'against_earlier_pages_only',
+    };
+  }
+  return {
+    mode: 'all_stable_columns',
+    excluded_columns: dedupeExcludedColumns(),
+    scope: 'against_earlier_pages_only',
+  };
 }
 
 // =============================================================================
-// Talking to the page (via background.js)
+// Talking to the page (direct tab messaging; background only for assist)
 // =============================================================================
 
-/** Send a command to the content script; re-inject once if it is missing. */
+async function injectIntoTab() {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: state.tabId },
+      files: ['content.js'],
+    });
+    return { ok: true };
+  } catch (err) {
+    // Fall back to the background worker (same API; useful if the gesture path differs).
+    try {
+      const e = await chrome.runtime.sendMessage({ type: 'ensure-injected', tabId: state.tabId });
+      if (e && e.ok) return { ok: true };
+      return { ok: false, error: (e && e.error) || String((err && err.message) || err) };
+    } catch (err2) {
+      return { ok: false, error: String((err2 && err2.message) || err2 || err.message || err) };
+    }
+  }
+}
+
+/**
+ * Send a command to the content script.
+ * - Re-injects once if the content script is missing.
+ * - Retries idempotent commands (status / extract / scroll-step) once on channel close.
+ */
 async function callTab(payload, opts) {
-  const retry = !opts || opts.retry !== false;
-  const r = await chrome.runtime.sendMessage({ type: 'relay', tabId: state.tabId, payload });
-  if (r && r.ok) {
-    if (r.res && r.res.ok === false) throw new Error(r.res.error || 'page reported an error');
-    return r.res;
+  const options = opts || {};
+  const allowInjectRetry = options.retry !== false;
+  const allowChannelRetry = options.channelRetried !== true && IDEMPOTENT_COMMANDS.has(payload.type);
+
+  try {
+    const res = await chrome.tabs.sendMessage(state.tabId, payload);
+    if (res && res.ok === false) throw new Error(res.error || 'page reported an error');
+    return res;
+  } catch (err) {
+    const msg = String((err && err.message) || err);
+    if (CHANNEL_CLOSED_RE.test(msg)) {
+      if (allowInjectRetry) {
+        const inj = await injectIntoTab();
+        if (inj.ok) return callTab(payload, { retry: false, channelRetried: options.channelRetried });
+        throw new Error('Cannot reach the page (no site access?): ' + (inj.error || msg));
+      }
+      if (allowChannelRetry) {
+        await sleep(50);
+        return callTab(payload, { retry: false, channelRetried: true });
+      }
+    }
+    throw new Error(msg);
   }
-  const msg = (r && r.error) || 'no response';
-  if (retry && /Receiving end does not exist|Could not establish connection/i.test(msg)) {
-    const e = await chrome.runtime.sendMessage({ type: 'ensure-injected', tabId: state.tabId });
-    if (e && e.ok) return callTab(payload, { retry: false });
-    throw new Error('Cannot reach the page (no site access?): ' + ((e && e.error) || msg));
-  }
-  throw new Error(msg);
 }
 
 // =============================================================================
@@ -170,10 +228,15 @@ function registerColumns(cols) {
   return changed;
 }
 
-/** Add one page of extracted rows. Returns {found, added}. */
+/**
+ * Add one page of extracted rows.
+ * Identical rows on the *same* page/step are kept; only fingerprints from
+ * earlier pages/scroll steps cause a re-sighting skip.
+ */
 function ingest(res, pageNo, timestamp) {
   const changed = registerColumns(res.columns);
   let added = 0;
+  const pageFingerprints = new Set();
   for (const vals of res.rows) {
     const fp = fingerprint(vals);
     if (!fp) continue;
@@ -181,13 +244,17 @@ function ingest(res, pageNo, timestamp) {
       state.dupes++;
       continue;
     }
-    state.seen.add(fp);
+    pageFingerprints.add(fp);
     const stored = {};
     for (const k of Object.keys(vals)) if (!state.deletedKeys.has(k)) stored[k] = vals[k];
     state.rows.push({ vals: stored, source_url: res.url, collected_at_utc: timestamp, page: pageNo });
     added++;
   }
-  if (changed) renderHead();
+  for (const fp of pageFingerprints) state.seen.add(fp);
+  if (changed) {
+    renderHead();
+    refreshDedupeByOptions();
+  }
   if (added) state.dirty = true;
   return { found: res.rows.length, added };
 }
@@ -201,13 +268,16 @@ function resetData(keepColumns) {
   state.startUrl = '';
   state.stopReason = '';
   state.dirty = false;
+  state.csvNeutralizedCells = 0;
   if (!keepColumns) {
     state.columns = [];
     state.deletedKeys = new Set();
     state.kindCounters = {};
     state.volatileKeys = new Set();
+    state.dedupeByKey = '';
   }
   renderHead();
+  refreshDedupeByOptions();
   renderAll();
 }
 
@@ -238,7 +308,7 @@ function renderAll() {
       : '';
 }
 
-/** Header: one editable name box, fill-rate and delete button per column. */
+/** Header: editable name, fill-rate, exclude-from-dedupe toggle, delete. */
 function renderHead() {
   const tr = document.createElement('tr');
   for (const col of state.columns) {
@@ -258,12 +328,28 @@ function renderHead() {
     const fill = document.createElement('span');
     fill.dataset.fillKey = col.key;
     fill.textContent = '';
+
+    const volLabel = document.createElement('label');
+    volLabel.className = 'vol';
+    volLabel.title = 'Exclude this column from the dedupe fingerprint (for live counters / relative times)';
+    const vol = document.createElement('input');
+    vol.type = 'checkbox';
+    vol.checked = state.volatileKeys.has(col.key);
+    vol.setAttribute('aria-label', 'Exclude from dedupe');
+    vol.addEventListener('change', () => {
+      if (vol.checked) state.volatileKeys.add(col.key);
+      else state.volatileKeys.delete(col.key);
+    });
+    const volText = document.createElement('span');
+    volText.textContent = 'exclude from dedupe';
+    volLabel.append(vol, volText);
+
     const del = document.createElement('button');
     del.type = 'button';
     del.textContent = 'Delete';
     del.title = 'Remove this column from the export';
     del.addEventListener('click', () => deleteColumn(col));
-    line.append(fill, del);
+    line.append(fill, volLabel, del);
 
     wrap.append(input, line);
     th.appendChild(wrap);
@@ -277,6 +363,29 @@ function renderHead() {
   }
   el.previewHead.replaceChildren(tr);
   renderFillRates();
+}
+
+function refreshDedupeByOptions() {
+  const prev = state.dedupeByKey || el.dedupeBy.value || '';
+  const frag = document.createDocumentFragment();
+  const opt0 = document.createElement('option');
+  opt0.value = '';
+  opt0.textContent = 'All stable columns (exclude toggled)';
+  frag.appendChild(opt0);
+  for (const col of state.columns) {
+    const opt = document.createElement('option');
+    opt.value = col.key;
+    opt.textContent = col.name + ' only';
+    frag.appendChild(opt);
+  }
+  el.dedupeBy.replaceChildren(frag);
+  if (prev && state.columns.some((c) => c.key === prev)) {
+    el.dedupeBy.value = prev;
+    state.dedupeByKey = prev;
+  } else {
+    el.dedupeBy.value = '';
+    state.dedupeByKey = '';
+  }
 }
 
 function renderFillRates() {
@@ -322,13 +431,17 @@ function renameColumn(col, input) {
   }
   col.name = name;
   input.value = name;
+  refreshDedupeByOptions();
 }
 
 function deleteColumn(col) {
   state.deletedKeys.add(col.key);
   state.columns = state.columns.filter((c) => c !== col);
+  state.volatileKeys.delete(col.key);
+  if (state.dedupeByKey === col.key) state.dedupeByKey = '';
   for (const r of state.rows) delete r.vals[col.key];
   renderHead();
+  refreshDedupeByOptions();
   renderAll();
 }
 
@@ -340,6 +453,7 @@ function setRunning(running) {
   }
   el.btnStop.disabled = !running;
   for (const r of document.querySelectorAll('input[name="mode"]')) r.disabled = running;
+  el.dedupeBy.disabled = running;
   if (!running) refreshAccessUi();
 }
 
@@ -394,7 +508,12 @@ async function refreshPreview() {
     resetData(state.columns.length > 0 && res.matched && state.previewSig === state.sig);
     state.previewSig = state.sig;
     state.isPreview = true;
-    ingest(res, 1, new Date().toISOString());
+    const ts = new Date().toISOString();
+    const { found, added } = ingest(res, 1, ts);
+    // Keep pages_visited ready so a preview export has accurate metadata.
+    state.pages = [{ page: 1, url: res.url, rows: found, new_rows: added, timestamp_utc: ts }];
+    state.pageCounter = 1;
+    state.startUrl = res.url;
     state.dirty = false;
     renderAll();
     setStatus('Ready. ' + res.rows.length + ' rows visible on this page.');
@@ -464,15 +583,44 @@ async function refreshAccessUi() {
   }
 }
 
+async function otherCaptureWindowCount() {
+  try {
+    const r = await chrome.runtime.sendMessage({ type: 'other-capture-windows', tabId: state.tabId });
+    return (r && r.ok && r.count) || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
 /** Must be called directly from a click handler (needs a user gesture). */
 async function requestSiteAccess() {
+  const others = await otherCaptureWindowCount();
+  if (others > 0) {
+    const ok = confirm(
+      'Another OpenCapture window is open. Granting access for this origin removes any other ' +
+        'origin this extension was granted, which can interrupt a crawl in the other window.\n\n' +
+        'Continue and request access for ' + state.originPattern + '?'
+    );
+    if (!ok) return false;
+  }
+
   const granted = await chrome.permissions.request({ origins: [state.originPattern] });
   if (granted) {
     // Enforce "one origin at a time": drop any other origin we were granted earlier.
     try {
       const all = await chrome.permissions.getAll();
-      const others = (all.origins || []).filter((o) => o !== state.originPattern);
-      if (others.length) await chrome.permissions.remove({ origins: others });
+      const drop = (all.origins || []).filter((o) => o !== state.originPattern);
+      if (drop.length) {
+        if (others > 0) {
+          const ok = confirm(
+            'This will revoke site access for: ' + drop.join(', ') +
+              '\n\nThat may stop a crawl in another capture window. Revoke those origins?'
+          );
+          if (ok) await chrome.permissions.remove({ origins: drop });
+        } else {
+          await chrome.permissions.remove({ origins: drop });
+        }
+      }
     } catch (_) { /* best effort */ }
   }
   return granted;
@@ -499,6 +647,7 @@ function readSettings(mode) {
   const scrollWait = Math.max(1, Math.min(60, parseFloat(el.scrollWait.value) || 6));
   el.minDelay.value = String(min);
   el.maxDelay.value = String(max);
+  state.dedupeByKey = el.dedupeBy.value || '';
   return {
     mode,
     delay_min_seconds: min,
@@ -512,6 +661,7 @@ function readSettings(mode) {
     auto_revoke_after_crawl: el.chkAutoRevoke.checked,
     candidate_signature: state.sig,
     candidate_kind: state.candidateKind,
+    dedupe: dedupeRule(),
   };
 }
 
@@ -543,7 +693,7 @@ async function waitForPageChange(before, timeoutMs) {
       unreachable = true;
       if (Date.now() - lastEnsure > 2000) {
         lastEnsure = Date.now();
-        chrome.runtime.sendMessage({ type: 'ensure-injected', tabId: state.tabId }).catch(() => {});
+        injectIntoTab().catch(() => {});
       }
       continue;
     }
@@ -670,19 +820,26 @@ async function runCrawl(singlePage) {
 // =============================================================================
 
 /**
- * CSV formula-injection defense: if the first non-whitespace character is
- * = + - @ (or the cell starts with TAB / CR), prefix a single quote so
- * spreadsheet software treats the cell as text.
+ * CSV formula-injection defense.
+ * Neutralize when the first char is TAB/CR, the first non-whitespace char is
+ * = + - @, the value has leading whitespace before a formula marker, or it
+ * contains a newline-then-= smuggle. Strict plain numbers like -5 or +1.5%
+ * are left alone. Returns { text, neutralized }.
  */
 function neutralizeFormula(value) {
   const s = String(value == null ? '' : value);
-  if (/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) return "'" + s;
-  return s;
+  if (/^[+-]?\d+([.,]\d+)*%?$/.test(s)) return { text: s, neutralized: false };
+  if (/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s) || /\n\s*[=+\-@]/.test(s)) {
+    return { text: "'" + s, neutralized: true };
+  }
+  return { text: s, neutralized: false };
 }
 
 /** RFC 4180 field: always quoted, embedded quotes doubled. */
-function csvField(value) {
-  return '"' + neutralizeFormula(value).replace(/"/g, '""') + '"';
+function csvField(value, counter) {
+  const n = neutralizeFormula(value);
+  if (n.neutralized && counter) counter.count++;
+  return '"' + n.text.replace(/"/g, '""') + '"';
 }
 
 function exportColumns() {
@@ -694,8 +851,10 @@ function rowCells(r) {
 }
 
 function buildCsv() {
-  const lines = [exportColumns().map(csvField).join(',')];
-  for (const r of state.rows) lines.push(rowCells(r).map(csvField).join(','));
+  const counter = { count: 0 };
+  const lines = [exportColumns().map((v) => csvField(v, counter)).join(',')];
+  for (const r of state.rows) lines.push(rowCells(r).map((v) => csvField(v, counter)).join(','));
+  state.csvNeutralizedCells = counter.count;
   return lines.join('\r\n') + '\r\n'; // RFC 4180: CRLF line endings
 }
 
@@ -710,9 +869,15 @@ function buildJson() {
 }
 
 function buildTsv() {
-  const clean = (v) => neutralizeFormula(v).replace(/[\t\r\n]+/g, ' ');
+  const counter = { count: 0 };
+  const clean = (v) => {
+    const n = neutralizeFormula(v);
+    if (n.neutralized) counter.count++;
+    return n.text.replace(/[\t\r\n]+/g, ' ');
+  };
   const lines = [exportColumns().map(clean).join('\t')];
   for (const r of state.rows) lines.push(rowCells(r).map(clean).join('\t'));
+  state.csvNeutralizedCells = counter.count;
   return lines.join('\n');
 }
 
@@ -725,14 +890,16 @@ function utcStamp() {
   return new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 }
 
+/**
+ * Base file name (no extension). Custom names get a UTC timestamp suffix so
+ * CSV and JSON exports in the same second cannot collide on the companion log.
+ */
 function baseFileName() {
-  let name = el.fileName.value.trim().replace(/\.(csv|json)$/i, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '');
-  if (!name) {
-    let host = 'page';
-    try { host = new URL(state.pageUrl).hostname.replace(/[^A-Za-z0-9.-]/g, '_'); } catch (_) { /* keep default */ }
-    name = 'opencapture_' + host + '_' + utcStamp();
-  }
-  return name.slice(0, 100);
+  let custom = el.fileName.value.trim().replace(/\.(csv|json)$/i, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '');
+  if (custom) return (custom + '_' + utcStamp()).slice(0, 120);
+  let host = 'page';
+  try { host = new URL(state.pageUrl).hostname.replace(/[^A-Za-z0-9.-]/g, '_'); } catch (_) { /* keep default */ }
+  return ('opencapture_' + host + '_' + utcStamp()).slice(0, 120);
 }
 
 /** Save bytes through a Blob URL + <a download>: no "downloads" permission needed. */
@@ -747,17 +914,46 @@ function saveBytes(bytes, filename, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
+function preparePreviewExport() {
+  if (!state.isPreview) return;
+  state.isPreview = false;
+  state.stopReason = 'Single page extract (preview export)';
+  state.lastSettings = {
+    mode: 'preview-export',
+    delay_min_seconds: null,
+    delay_max_seconds: null,
+    max_pages: 1,
+    stop_after_empty_pages: null,
+    scroll_wait_seconds: null,
+    scroll_style: null,
+    next_selector: null,
+    site_access_requested: false,
+    auto_revoke_after_crawl: el.chkAutoRevoke.checked,
+    candidate_signature: state.sig,
+    candidate_kind: state.candidateKind,
+    dedupe: dedupeRule(),
+  };
+  if (!state.pages.length && state.rows.length) {
+    const first = state.rows[0];
+    state.pages = [{
+      page: 1,
+      url: first.source_url,
+      rows: state.rows.length,
+      new_rows: state.rows.length,
+      timestamp_utc: first.collected_at_utc,
+    }];
+    state.startUrl = state.startUrl || first.source_url;
+    state.pageCounter = 1;
+  }
+}
+
 async function exportFile(format) {
   if (state.running) return;
   if (!state.rows.length) {
     el.exportInfo.textContent = 'Nothing to export yet.';
     return;
   }
-  if (state.isPreview) {
-    state.isPreview = false; // exporting the preview = a single-page extract
-    state.stopReason = state.stopReason || 'Single page extract';
-    if (!state.lastSettings) state.lastSettings = readSettings(document.querySelector('input[name="mode"]:checked').value);
-  }
+  preparePreviewExport();
   const base = baseFileName();
   const enc = new TextEncoder();
   let bytes;
@@ -771,12 +967,14 @@ async function exportFile(format) {
     ext = 'csv';
     mime = 'text/csv;charset=utf-8';
   } else {
+    state.csvNeutralizedCells = 0;
     bytes = enc.encode(buildJson());
     ext = 'json';
     mime = 'application/json';
   }
 
   const filename = base + '.' + ext;
+  const logName = base + '.' + ext + '.log.json';
   const hash = await sha256Hex(bytes);
   const log = {
     tool_name: TOOL_NAME,
@@ -789,6 +987,13 @@ async function exportFile(format) {
     total_rows_exported: state.rows.length,
     stop_reason: state.stopReason || 'Not crawled (single page)',
     columns_exported: exportColumns(),
+    dedupe: {
+      rule: dedupeRule(),
+      excluded_columns: dedupeExcludedColumns(),
+      re_sightings: state.dupes,
+      duplicates_skipped: state.dupes, // alias kept for older readers
+    },
+    csv_neutralized_cells: format === 'csv' ? state.csvNeutralizedCells : 0,
     exported_file: {
       file_name: filename,
       format: format,
@@ -802,10 +1007,10 @@ async function exportFile(format) {
 
   saveBytes(bytes, filename, mime);
   await sleep(500); // avoid Chrome coalescing the two downloads
-  saveBytes(enc.encode(JSON.stringify(log, null, 2) + '\n'), base + '_log.json', 'application/json');
+  saveBytes(enc.encode(JSON.stringify(log, null, 2) + '\n'), logName, 'application/json');
 
   state.dirty = false;
-  el.exportInfo.textContent = 'Saved ' + filename + ' and ' + base + '_log.json (SHA-256 ' + hash.slice(0, 16) + '...).';
+  el.exportInfo.textContent = 'Saved ' + filename + ' and ' + logName + ' (SHA-256 ' + hash.slice(0, 16) + '...).';
 }
 
 async function copyToClipboard() {
@@ -891,10 +1096,13 @@ function init() {
       detect();
     }
   });
+  el.dedupeBy.addEventListener('change', () => {
+    state.dedupeByKey = el.dedupeBy.value || '';
+  });
   for (const r of document.querySelectorAll('input[name="mode"]')) r.addEventListener('change', onModeChange);
   onModeChange();
 
-  // Messages pushed by the content script (picker results, new page contexts).
+  // Messages pushed by the content script (picker results).
   chrome.runtime.onMessage.addListener((msg, sender) => {
     if (sender.id !== chrome.runtime.id || !sender.tab || sender.tab.id !== state.tabId || !msg) return;
     if (msg.type === 'next-picked') {
@@ -911,6 +1119,16 @@ function init() {
     }
   });
 
+  // Re-inject after navigations from this window so a sleeping service worker
+  // cannot drop Next-mode re-attachment mid-crawl.
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (tabId !== state.tabId || changeInfo.status !== 'complete') return;
+    if (!state.running) return;
+    const mode = document.querySelector('input[name="mode"]:checked');
+    if (!mode || mode.value !== 'next') return;
+    injectIntoTab().catch(() => {});
+  });
+
   // Warn before closing with unexported data; tidy the page outline on exit.
   window.addEventListener('beforeunload', (e) => {
     if (state.dirty && state.rows.length) {
@@ -919,11 +1137,12 @@ function init() {
     }
   });
   window.addEventListener('pagehide', () => {
-    chrome.runtime.sendMessage({ type: 'relay', tabId: state.tabId, payload: { type: 'clear-highlight' } }).catch(() => {});
+    chrome.tabs.sendMessage(state.tabId, { type: 'clear-highlight' }).catch(() => {});
     chrome.runtime.sendMessage({ type: 'track', tabId: state.tabId, on: false }).catch(() => {});
   });
 
   renderHead();
+  refreshDedupeByOptions();
   renderAll();
   refreshAccessUi();
   detect();

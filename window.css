@@ -96,6 +96,14 @@ thead th { position: sticky; top: 0; background: #f0f3f8; z-index: 1; min-width:
 th.meta, td.meta { color: var(--muted); background: #fafbfc; }
 thead th.meta { background: #e8ecf2; }
 .colhead { display: flex; flex-direction: column; gap: 3px; }
-.colhead input { width: 100%; font-size: 12px; padding: 3px 5px; }
-.colhead .line { display: flex; justify-content: space-between; align-items: center; font-weight: 400; font-size: 11px; color: var(--muted); }
+.colhead input[type="text"] { width: 100%; font-size: 12px; padding: 3px 5px; }
+.colhead .line { display: flex; justify-content: space-between; align-items: center; font-weight: 400; font-size: 11px; color: var(--muted); gap: 6px; }
+.colhead .vol {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+}
 .colhead button { padding: 1px 6px; font-size: 11px; }

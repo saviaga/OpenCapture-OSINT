@@ -9,7 +9,7 @@
  * data anywhere except back to the OpenCapture-OSINT window via
  * chrome.runtime messaging. No network APIs are used.
  *
- * Commands (sent by the window through background.js):
+ * Commands (sent by the capture window via chrome.tabs.sendMessage):
  *   detect {sig, scroll}   find candidates, highlight best / the one matching sig
  *   cycle  {scroll}        highlight the next-ranked candidate
  *   extract {sig}          extract all rows of the active candidate
@@ -25,7 +25,9 @@
 
   // Guard against double injection (background re-injects after navigations,
   // and the window may ask for injection "just in case").
-  if (globalThis.__openCaptureOsint) return;
+  // Use strict === true so a page-clobbered id (e.g. <a id="__openCaptureOsint">)
+  // which is truthy but not boolean true cannot disable the content script.
+  if (globalThis.__openCaptureOsint === true) return;
   globalThis.__openCaptureOsint = true;
 
   // ===========================================================================
@@ -57,9 +59,47 @@
   ]);
   const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
 
-  const collapse = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  /** Normalize whitespace and strip C0 controls except tab/newline (those collapse to space). */
+  const collapse = (s) =>
+    String(s == null ? '' : s)
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   const clip = (s) => (s.length > MAX_CELL_LENGTH ? s.slice(0, MAX_CELL_LENGTH) : s);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * Visible text only: skips script/style/hidden nodes, treats <br> as a space
+   * (textContent would glue "of<br>world" into "ofworld").
+   */
+  function visibleText(root) {
+    if (!root) return '';
+    let out = '';
+    const walk = (node) => {
+      if (node.nodeType === 3) {
+        out += node.nodeValue;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (SKIP_TAGS.has(node.tagName) || node instanceof SVGElement) return;
+      if (node !== root && !isRendered(node)) return;
+      if (node.tagName === 'BR') {
+        out += ' ';
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return collapse(out);
+  }
+
+  /** Avoid doubled names like "link link" when appending a kind suffix to a hint. */
+  function withKindSuffix(hint, suffix) {
+    const h = String(hint || '').trim();
+    if (!h) return '';
+    if (new RegExp('(?:^|\\s)' + suffix + '$', 'i').test(h)) return h;
+    return h + ' ' + suffix;
+  }
 
   /** Return an absolute URL only for harmless schemes (drops javascript:, data:, ...). */
   function safeUrl(raw) {
@@ -163,7 +203,7 @@
       );
     }
     if (!headerRow) return [];
-    return Array.from(headerRow.cells).map((c) => collapse(c.textContent).slice(0, 60));
+    return Array.from(headerRow.cells).map((c) => visibleText(c).slice(0, 60));
   }
 
   function mean(a) {
@@ -459,11 +499,19 @@
     const col = makeCollector();
     Array.from(tr.cells).forEach((cell, i) => {
       const hint = hints[i] || '';
-      put(col, 'c' + i, 'text', collapse(cell.textContent), hint);
+      put(col, 'c' + i, 'text', visibleText(cell), hint);
       const a = cell.querySelector('a[href]');
-      if (a) put(col, 'c' + i + '@href', 'link', safeUrl(a.href), hint ? hint + ' link' : '');
+      if (a) put(col, 'c' + i + '@href', 'link', safeUrl(a.href), withKindSuffix(hint, 'link'));
       const img = cell.querySelector('img[src]');
-      if (img) put(col, 'c' + i + '@src', 'image', safeUrl(img.currentSrc || img.src), hint ? hint + ' image' : '');
+      if (img) {
+        put(
+          col,
+          'c' + i + '@src',
+          'image',
+          safeUrl(img.currentSrc || img.src),
+          withKindSuffix(hint, 'image')
+        );
+      }
     });
     return col;
   }
@@ -745,7 +793,19 @@
     for (const el of clickables) {
       if (++n > 5000) break;
       if (!isRendered(el)) continue;
-      if (active && active.container.contains(el)) continue; // ignore controls inside the data rows
+      // Skip controls inside an individual list/table row, but allow pagers that
+      // sit in the same container (quotes.toscrape, HN "More"). Keep rel=next
+      // even when nested in a row.
+      const inRow = active && active.items.some((it) => it.contains(el));
+      if (
+        inRow &&
+        !(el.getAttribute('rel') || '')
+          .toLowerCase()
+          .split(/\s+/)
+          .includes('next')
+      ) {
+        continue;
+      }
       const score = scoreNext(el);
       if (score < 40) continue;
       const disabled = isDisabled(el);
@@ -1056,7 +1116,4 @@
         return false;
     }
   });
-
-  // Tell the window a (new) page context is ready. Used after navigations.
-  sendToWindow({ type: 'content-ready', instanceId: INSTANCE_ID, href: location.href });
 })();

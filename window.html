@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenCapture-OSINT</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- No inline scripts or styles anywhere: the extension CSP forbids them. -->
+  <link rel="stylesheet" href="window.css">
+</head>
+<body>
+  <header class="top">
+    <h1>OpenCapture-OSINT</h1>
+    <span class="badge">local only &middot; no network &middot; data held in memory</span>
+    <span id="target" class="target"></span>
+  </header>
+
+  <main>
+    <!-- 1. Structure detection -->
+    <section class="panel">
+      <h2>1. Data structure</h2>
+      <div class="row">
+        <button id="btnDetect" type="button">Re-detect</button>
+        <button id="btnCycle" type="button">Try another table</button>
+        <button id="btnClearOutline" type="button">Clear outline</button>
+        <span id="candInfo" class="info"></span>
+      </div>
+    </section>
+
+    <!-- 2. Pagination -->
+    <section class="panel">
+      <h2>2. Pagination</h2>
+      <div class="row radios">
+        <label><input type="radio" name="mode" value="next" checked> Next button</label>
+        <label><input type="radio" name="mode" value="down"> Infinite scroll down</label>
+        <label><input type="radio" name="mode" value="up"> Infinite scroll up</label>
+      </div>
+      <div id="nextControls" class="row">
+        <button id="btnFindNext" type="button">Auto-detect Next</button>
+        <button id="btnPickNext" type="button">Pick Next button</button>
+        <button id="btnUseAuto" type="button" disabled>Use auto-detect</button>
+        <span id="nextInfo" class="info">Auto-detect will be used when the crawl starts.</span>
+      </div>
+    </section>
+
+    <!-- 3. Crawl settings -->
+    <section class="panel">
+      <h2>3. Crawl settings</h2>
+      <div class="row fields">
+        <label>Min delay (s) <input id="minDelay" type="number" min="0.5" max="120" step="0.1" value="1.5"></label>
+        <label>Max delay (s) <input id="maxDelay" type="number" min="0.5" max="120" step="0.1" value="3.0"></label>
+        <label>Max pages <input id="maxPages" type="number" min="1" max="100000" step="1" value="50"></label>
+        <label>Stop after N empty pages <input id="emptyStop" type="number" min="1" max="1000" step="1" value="3"></label>
+        <label>Scroll wait (s) <input id="scrollWait" type="number" min="1" max="60" step="1" value="6"></label>
+        <label>Scroll style
+          <select id="scrollStyle">
+            <option value="jump">Jump to end</option>
+            <option value="viewport">Screen-sized steps (X, virtualized feeds)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label class="check"><input id="chkAccess" type="checkbox" checked>
+          Request access to this site (Next mode only, so the crawl survives page reloads)</label>
+      </div>
+      <div class="row">
+        <label class="check"><input id="chkAutoRevoke" type="checkbox"> Auto-revoke site access when the crawl finishes</label>
+        <button id="btnRevoke" type="button" disabled>Revoke site access</button>
+        <span id="accessInfo" class="info"></span>
+      </div>
+      <div class="row">
+        <label class="grow">Case note
+          <input id="caseNote" type="text" maxlength="2000" placeholder="Case ID / reason for collection (saved in the collection log)">
+        </label>
+      </div>
+    </section>
+
+    <!-- 4. Run -->
+    <section class="panel">
+      <h2>4. Run</h2>
+      <div class="row">
+        <button id="btnOnce" type="button">Extract this page only</button>
+        <button id="btnStart" type="button" class="primary">Start crawl</button>
+        <button id="btnStop" type="button" class="danger" disabled>Stop</button>
+        <span id="status" class="info" role="status" aria-live="polite">Ready.</span>
+      </div>
+      <div class="stats">
+        <span>Rows: <b id="statRows">0</b></span>
+        <span>Pages: <b id="statPages">0</b></span>
+        <span>Duplicates skipped: <b id="statDupes">0</b></span>
+        <span>Stop reason: <b id="statStop">&ndash;</b></span>
+      </div>
+    </section>
+
+    <!-- 5. Export -->
+    <section class="panel">
+      <h2>5. Export</h2>
+      <div class="row">
+        <label class="grow">File name (no extension)
+          <input id="fileName" type="text" maxlength="100" placeholder="auto: opencapture_<host>_<UTC time>">
+        </label>
+      </div>
+      <div class="row">
+        <button id="btnCsv" type="button">Export CSV (+ log)</button>
+        <button id="btnJson" type="button">Export JSON (+ log)</button>
+        <button id="btnCopy" type="button">Copy to clipboard</button>
+        <button id="btnClear" type="button" class="danger">Discard all data</button>
+        <span id="exportInfo" class="info"></span>
+      </div>
+    </section>
+
+    <!-- Preview -->
+    <section class="panel wide">
+      <h2>Preview <span id="previewNote" class="info"></span></h2>
+      <div class="tablewrap">
+        <table id="preview">
+          <thead id="previewHead"></thead>
+          <tbody id="previewBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="window.js"></script>
+</body>
+</html>

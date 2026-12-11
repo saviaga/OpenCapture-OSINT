@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "OpenCapture-OSINT",
+  "version": "1.0.0",
+  "description": "Private, local-only table/list scraper for OSINT researchers. No network access, no storage, no telemetry.",
+  "minimum_chrome_version": "114",
+  "permissions": ["activeTab", "scripting"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "OpenCapture-OSINT: capture data from this page",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; connect-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self'"
+  }
+}

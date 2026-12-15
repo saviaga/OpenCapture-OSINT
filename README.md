@@ -17,6 +17,8 @@ See [SECURITY.md](SECURITY.md) for the threat model.
 | `background.js` | Service worker: opens the window, relays messages to the tab, re-injects after navigation |
 | `content.js` | Runs in the page (isolated world): detection, red outline, Next picker, extraction, scrolling |
 | `window.html` / `window.js` / `window.css` | The capture window: preview, column controls, crawl control, exports |
+| `fixtures/telegram_channel.html` | Local `t.me/s/…` markup fixture for Telegram mode / graph checks |
+| `scripts/verify-telegram-fixture.mjs` | Offline DOM check of the fixture (optional; needs `jsdom`) |
 | `icons/` | Toolbar icons |
 
 ## Install (unpacked)
@@ -49,11 +51,49 @@ The extension does **not** request `tabs`, `storage`, `downloads`, `clipboardRea
    - **Infinite scroll up**: scrolls up, for feeds that load older items at the top such as `t.me/s/<channel>`.
 4. **Set crawl controls.** Defaults: random delay 1.5–3.0 s between pages, max 50 pages, stop after 3 consecutive pages with no new rows. Add a **case note**.
 5. **Start crawl** (or **Extract this page only**). Stop at any time with **Stop**. The exact stop reason is recorded.
-6. **Export.** CSV (UTF-8 with BOM), JSON, or copy to clipboard. CSV and JSON exports also save `<name>_log.json`.
+6. **Export.** CSV (UTF-8 with BOM), JSON, copy to clipboard, or **Export graph** (Gephi Lite). CSV, JSON and graph exports also save a `_log.json` with SHA-256 hashes.
 
 ### X (Twitter) timelines
 
 On `x.com` / `twitter.com` the extension recognizes posts (`article[data-testid="tweet"]`) and produces fixed columns: `author`, `handle`, `text`, `posted_at`, `post_url`, `post_id`, `quoted_text`, `context`, `links`, `media_urls`, `replies`, `reposts`, `likes`, `views`. Use a profile, search or list page while logged in, choose **Infinite scroll down**, and keep **Scroll style = Screen-sized steps** (selected automatically on X). X removes off-screen posts from the page, so jumping straight to the bottom would skip posts. Engagement counts change between sightings, so they are left out of the dedupe fingerprint (a post is kept once, with the counts from the first sighting). X rate-limits fast scrolling: keep the delay at 1.5 s or more. Using X data is subject to X's terms and your legal context.
+
+### Telegram public channel previews
+
+On `https://t.me/s/<channel>` (or `telegram.me`) the extension recognizes posts (`.tgme_widget_message[data-post]`) and produces fixed columns:
+
+| Column | Contents |
+|---|---|
+| `channel` | Page channel handle (`@name`) |
+| `post_id` | Numeric id from `data-post` |
+| `post_url` | Canonical `https://t.me/<channel>/<id>` |
+| `posted_at` | `<time datetime>` when present |
+| `text` | Post body (emoji `<img alt>` / `<br>` normalized) |
+| `forwarded_from` | Source `@handle` and URL when the post is a forward; `(forwarded, source unresolved)` if the header is empty |
+| `mentions` | Other `@handles` / `t.me/<handle>` targets (not bots, not the page channel), deduped, separated by `; ` |
+| `bots` | Handles ending in `bot`, or `t.me/…?start=` / `?startapp` links |
+| `domains` | Registrable host of each external `http(s)` link (not `t.me` / `telegram.me`) |
+| `links` | Full external URLs (`http`/`https`/`mailto`/`tel`) |
+| `views` | View count when shown (volatile; excluded from dedupe) |
+
+**Infinite scroll up** is selected automatically on these pages (older posts load above). Channel title, description and subscriber count are stored in the collection log as `page_meta` when available. The extension never clicks Join, never follows bots, and never calls Telegram APIs — it only reads the DOM of the tab you opened. Using Telegram data is subject to Telegram's terms and your legal context.
+
+Offline check: open `fixtures/telegram_channel.html` in a tab via a local static server (or run `node scripts/verify-telegram-fixture.mjs` after `npm install jsdom --no-save`).
+
+### Export graph (Gephi Lite)
+
+From rows captured in Telegram mode, **Export graph** builds:
+
+- `<name>_graph_nodes.csv` — `Id`, `Label`, `type` (`telegram_channel` / `telegram_bot` / `telegram_handle` / `domain`), `posts`
+- `<name>_graph_edges.csv` — `Source`, `Target`, `Type` (`Directed`), `edge_type` (`forwarded_from` / `mentions` / `links_domain` / `links_bot`), `Weight` (post count), `first_seen`, `last_seen`, `evidence` (sample post URLs)
+- `<name>_graph.gexf` — same graph as GEXF 1.3 for tools that prefer a single file
+- `<name>_graph_log.json` — provenance log with SHA-256 of **each** exported file
+
+Options:
+
+- **Defang domain labels** — `example.com` → `example[.]com` in the Label column (Ids stay plain for stable joins).
+- **Anonymize non-channel handles** — `telegram_handle` nodes become `Account A`, `Account B`, … and a private `<name>_graph_account_key.json` maps aliases back to `@handles`. Channel, bot and domain nodes are unchanged.
+
+**Import into [Gephi Lite](https://gephi.org/gephi-lite/):** File → Import → import `*_nodes.csv` (node list; mark `Id` as id, `Label` as label) then `*_edges.csv` (edge list; `Source` / `Target`; directed). Or open the `.gexf`. Set edge weight to `Weight` and use `edge_type` / `type` for filters or appearance.
 
 ### Deduplication
 
@@ -106,8 +146,18 @@ Load the extension, then work through these. Suggested public test sites are not
 - [ ] Press **Stop** mid-crawl: the stop reason is "Stopped by user".
 
 **Mode 3: Infinite scroll up** (`https://t.me/s/telegram` or any public channel's `t.me/s/<channel>` page)
-- [ ] Select "Infinite scroll up", **Start crawl**. The page scrolls to the top and older posts appear above. Rows grow with older posts.
-- [ ] Message text, links and `time` datetimes land in separate columns.
+- [ ] Opening the capture window on a `t.me/s/…` page auto-selects **Infinite scroll up**.
+- [ ] Candidate kind shows `tg-timeline`. Columns are the fixed Telegram set (`channel`, `post_id`, `post_url`, `posted_at`, `text`, `forwarded_from`, `mentions`, `bots`, `domains`, `links`, `views`).
+- [ ] **Start crawl**. The page scrolls to the top and older posts appear above. Rows grow with older posts; duplicates of the same `post_id` are skipped.
+- [ ] A forwarded post fills `forwarded_from`. `@mentions` / `t.me` handles land in `mentions` or `bots`; external hosts in `domains` / `links` (not `t.me`).
+- [ ] Export CSV/JSON: `_log.json` includes `page_meta` (title / description / subscribers when present on the page).
+- [ ] Optional offline: serve `fixtures/telegram_channel.html` or run `node scripts/verify-telegram-fixture.mjs`.
+
+**Graph export** (after a Telegram capture)
+- [ ] **Export graph** downloads `*_nodes.csv`, `*_edges.csv`, `*.gexf` and `*_log.json`. The log lists a SHA-256 for each file; `shasum -a 256` matches.
+- [ ] With **Defang domain labels** ticked, domain Labels use `example[.]com` while Ids stay `domain:example.com`.
+- [ ] With **Anonymize non-channel handles** ticked, mention nodes show `Account A`… and `*_account_key.json` maps them back. Channel/bot/domain labels stay clear.
+- [ ] Gephi Lite imports the node and edge CSVs (or the GEXF) as a directed graph with weights.
 
 **Delays and limits**
 - [ ] Set min 1.5 / max 3.0 and watch the status: each wait is a different value in that range.

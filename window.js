@@ -27,6 +27,7 @@ const el = {
   btnOnce: $('btnOnce'), btnStart: $('btnStart'), btnStop: $('btnStop'), status: $('status'),
   statRows: $('statRows'), statPages: $('statPages'), statDupes: $('statDupes'), statStop: $('statStop'),
   fileName: $('fileName'), btnCsv: $('btnCsv'), btnJson: $('btnJson'), btnCopy: $('btnCopy'), btnClear: $('btnClear'),
+  btnGraph: $('btnGraph'), chkDefang: $('chkDefang'), chkAnonHandles: $('chkAnonHandles'),
   exportInfo: $('exportInfo'), previewNote: $('previewNote'), previewHead: $('previewHead'), previewBody: $('previewBody'),
 };
 
@@ -63,6 +64,7 @@ const state = {
   running: false,
   stopRequested: false,
   lastSettings: null,
+  pageMeta: null,         // channel header etc. (Telegram) for the collection log
 };
 
 // =============================================================================
@@ -201,6 +203,7 @@ function resetData(keepColumns) {
   state.startUrl = '';
   state.stopReason = '';
   state.dirty = false;
+  state.pageMeta = null;
   if (!keepColumns) {
     state.columns = [];
     state.deletedKeys = new Set();
@@ -335,7 +338,7 @@ function deleteColumn(col) {
 function setRunning(running) {
   state.running = running;
   for (const b of [el.btnDetect, el.btnCycle, el.btnFindNext, el.btnPickNext, el.btnOnce, el.btnStart,
-    el.btnCsv, el.btnJson, el.btnCopy, el.btnClear]) {
+    el.btnCsv, el.btnJson, el.btnCopy, el.btnClear, el.btnGraph]) {
     b.disabled = running;
   }
   el.btnStop.disabled = !running;
@@ -394,6 +397,7 @@ async function refreshPreview() {
     resetData(state.columns.length > 0 && res.matched && state.previewSig === state.sig);
     state.previewSig = state.sig;
     state.isPreview = true;
+    if (res.page_meta && typeof res.page_meta === 'object') state.pageMeta = res.page_meta;
     ingest(res, 1, new Date().toISOString());
     state.dirty = false;
     renderAll();
@@ -522,6 +526,7 @@ async function extractPage() {
   const pageNo = ++state.pageCounter;
   const ts = new Date().toISOString();
   if (!state.startUrl) state.startUrl = res.url;
+  if (res.page_meta && typeof res.page_meta === 'object') state.pageMeta = res.page_meta;
   const { found, added } = ingest(res, pageNo, ts);
   state.pages.push({ page: pageNo, url: res.url, rows: found, new_rows: added, timestamp_utc: ts });
   renderSoon();
@@ -785,6 +790,7 @@ async function exportFile(format) {
     start_url: state.startUrl || state.pageUrl,
     case_note: el.caseNote.value,
     crawl_settings: state.lastSettings,
+    page_meta: state.pageMeta,
     pages_visited: state.pages,
     total_rows_exported: state.rows.length,
     stop_reason: state.stopReason || 'Not crawled (single page)',
@@ -823,6 +829,375 @@ async function copyToClipboard() {
 }
 
 // =============================================================================
+// Graph export (Gephi Lite: nodes.csv + edges.csv + optional .gexf)
+// =============================================================================
+
+function rowVal(r, key) {
+  return (r.vals && r.vals[key]) || '';
+}
+
+function splitMulti(value) {
+  return String(value || '')
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function defangDomain(host) {
+  return String(host || '').replace(/\./g, '[.]');
+}
+
+function normalizeHandleToken(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const m = s.match(/@?([A-Za-z][A-Za-z0-9_]{3,})/);
+  if (!m) return null;
+  return { id: m[1].toLowerCase(), label: '@' + m[1], handle: m[1] };
+}
+
+function parseForwardedFrom(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^\(forwarded/i.test(s)) return null;
+  const urlMatch = s.match(/https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z][A-Za-z0-9_]{3,})/i);
+  if (urlMatch) {
+    return { id: urlMatch[1].toLowerCase(), label: '@' + urlMatch[1], handle: urlMatch[1] };
+  }
+  return normalizeHandleToken(s);
+}
+
+function xmlEscape(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Build directed graph from captured Telegram (or compatible) rows.
+ * Node Id values are stable lowercase handles / registrable hosts.
+ */
+function buildGraph(opts) {
+  const defang = !!(opts && opts.defang);
+  const anonymize = !!(opts && opts.anonymize);
+
+  const nodes = new Map(); // id -> {id, label, type, posts}
+  const edges = new Map(); // key -> edge
+  const accountKey = []; // [{alias, handle, id}] when anonymizing
+  const anonMap = new Map(); // handle id -> Account X
+  let anonCount = 0;
+
+  function ensureNode(id, label, type) {
+    let n = nodes.get(id);
+    if (!n) {
+      n = { id, label, type, posts: 0 };
+      nodes.set(id, n);
+    } else {
+      if (type === 'telegram_channel' && n.type === 'telegram_handle') n.type = 'telegram_channel';
+      if (type === 'telegram_bot' && n.type !== 'telegram_bot') n.type = 'telegram_bot';
+      if (!n.label && label) n.label = label;
+    }
+    return n;
+  }
+
+  function bumpNode(id) {
+    const n = nodes.get(id);
+    if (n) n.posts++;
+  }
+
+  function aliasForHandle(id, label) {
+    if (!anonymize) return label;
+    if (anonMap.has(id)) return anonMap.get(id);
+    const letter = anonCount < 26
+      ? String.fromCharCode(65 + anonCount)
+      : String(anonCount + 1);
+    anonCount++;
+    const alias = 'Account ' + letter;
+    anonMap.set(id, alias);
+    accountKey.push({ alias, handle: label, id });
+    return alias;
+  }
+
+  function addEdge(source, target, edgeType, when, evidenceUrl) {
+    if (!source || !target || source === target) return;
+    const key = source + '\u0001' + target + '\u0001' + edgeType;
+    let e = edges.get(key);
+    if (!e) {
+      e = {
+        Source: source,
+        Target: target,
+        Type: 'Directed',
+        edge_type: edgeType,
+        Weight: 0,
+        first_seen: when || '',
+        last_seen: when || '',
+        evidence: [],
+      };
+      edges.set(key, e);
+    }
+    e.Weight++;
+    if (when) {
+      if (!e.first_seen || when < e.first_seen) e.first_seen = when;
+      if (!e.last_seen || when > e.last_seen) e.last_seen = when;
+    }
+    if (evidenceUrl && e.evidence.length < 5 && !e.evidence.includes(evidenceUrl)) {
+      e.evidence.push(evidenceUrl);
+    }
+  }
+
+  for (const r of state.rows) {
+    const channelRaw = rowVal(r, 'tg:channel');
+    const channel = normalizeHandleToken(channelRaw);
+    if (!channel) continue;
+    ensureNode(channel.id, channel.label, 'telegram_channel');
+    bumpNode(channel.id);
+
+    const when = rowVal(r, 'tg:posted_at') || r.collected_at_utc || '';
+    const evidence = rowVal(r, 'tg:post_url') || '';
+
+    const fwd = parseForwardedFrom(rowVal(r, 'tg:forwarded_from'));
+    if (fwd) {
+      ensureNode(fwd.id, fwd.label, 'telegram_channel');
+      bumpNode(fwd.id);
+      addEdge(channel.id, fwd.id, 'forwarded_from', when, evidence);
+    }
+
+    for (const m of splitMulti(rowVal(r, 'tg:mentions'))) {
+      const h = normalizeHandleToken(m);
+      if (!h || h.id === channel.id) continue;
+      ensureNode(h.id, h.label, 'telegram_handle');
+      bumpNode(h.id);
+      addEdge(channel.id, h.id, 'mentions', when, evidence);
+    }
+
+    for (const b of splitMulti(rowVal(r, 'tg:bots'))) {
+      const h = normalizeHandleToken(b);
+      if (!h) continue;
+      ensureNode(h.id, h.label, 'telegram_bot');
+      bumpNode(h.id);
+      addEdge(channel.id, h.id, 'links_bot', when, evidence);
+    }
+
+    for (const d of splitMulti(rowVal(r, 'tg:domains'))) {
+      const host = String(d).toLowerCase().trim();
+      if (!host) continue;
+      const id = 'domain:' + host;
+      const label = defang ? defangDomain(host) : host;
+      ensureNode(id, label, 'domain');
+      bumpNode(id);
+      addEdge(channel.id, id, 'links_domain', when, evidence);
+    }
+  }
+
+  // Apply anonymization to telegram_handle labels (and edge endpoints stay as ids).
+  const nodeRows = [];
+  for (const n of nodes.values()) {
+    let label = n.label;
+    if (n.type === 'telegram_handle') label = aliasForHandle(n.id, n.label);
+    nodeRows.push({
+      Id: n.id,
+      Label: label,
+      type: n.type,
+      posts: n.posts,
+    });
+  }
+  nodeRows.sort((a, b) => a.Id.localeCompare(b.Id));
+
+  const edgeRows = Array.from(edges.values()).map((e) => ({
+    Source: e.Source,
+    Target: e.Target,
+    Type: e.Type,
+    edge_type: e.edge_type,
+    Weight: e.Weight,
+    first_seen: e.first_seen,
+    last_seen: e.last_seen,
+    evidence: e.evidence.join(' '),
+  }));
+  edgeRows.sort((a, b) =>
+    a.Source.localeCompare(b.Source) ||
+    a.Target.localeCompare(b.Target) ||
+    a.edge_type.localeCompare(b.edge_type)
+  );
+
+  return { nodeRows, edgeRows, accountKey };
+}
+
+function buildCsvFromObjects(rows, columns) {
+  const lines = [columns.map(csvField).join(',')];
+  for (const r of rows) {
+    lines.push(columns.map((c) => csvField(r[c] == null ? '' : r[c])).join(','));
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+function buildGexf(nodeRows, edgeRows) {
+  const lines = [];
+  lines.push('<?xml version="1.0" encoding="UTF-8"?>');
+  lines.push('<gexf xmlns="http://gexf.net/1.3" version="1.3">');
+  lines.push('  <meta lastmodifieddate="' + xmlEscape(new Date().toISOString().slice(0, 10)) + '">');
+  lines.push('    <creator>' + xmlEscape(TOOL_NAME) + '</creator>');
+  lines.push('    <description>OpenCapture-OSINT graph export</description>');
+  lines.push('  </meta>');
+  lines.push('  <graph mode="static" defaultedgetype="directed">');
+  lines.push('    <attributes class="node">');
+  lines.push('      <attribute id="0" title="type" type="string"/>');
+  lines.push('      <attribute id="1" title="posts" type="integer"/>');
+  lines.push('    </attributes>');
+  lines.push('    <attributes class="edge">');
+  lines.push('      <attribute id="0" title="edge_type" type="string"/>');
+  lines.push('      <attribute id="1" title="first_seen" type="string"/>');
+  lines.push('      <attribute id="2" title="last_seen" type="string"/>');
+  lines.push('      <attribute id="3" title="evidence" type="string"/>');
+  lines.push('    </attributes>');
+  lines.push('    <nodes>');
+  for (const n of nodeRows) {
+    lines.push(
+      '      <node id="' + xmlEscape(n.Id) + '" label="' + xmlEscape(n.Label) + '">' +
+      '<attvalues>' +
+      '<attvalue for="0" value="' + xmlEscape(n.type) + '"/>' +
+      '<attvalue for="1" value="' + xmlEscape(String(n.posts)) + '"/>' +
+      '</attvalues></node>'
+    );
+  }
+  lines.push('    </nodes>');
+  lines.push('    <edges>');
+  edgeRows.forEach((e, i) => {
+    lines.push(
+      '      <edge id="' + i + '" source="' + xmlEscape(e.Source) + '" target="' + xmlEscape(e.Target) +
+      '" weight="' + xmlEscape(String(e.Weight)) + '">' +
+      '<attvalues>' +
+      '<attvalue for="0" value="' + xmlEscape(e.edge_type) + '"/>' +
+      '<attvalue for="1" value="' + xmlEscape(e.first_seen) + '"/>' +
+      '<attvalue for="2" value="' + xmlEscape(e.last_seen) + '"/>' +
+      '<attvalue for="3" value="' + xmlEscape(e.evidence) + '"/>' +
+      '</attvalues></edge>'
+    );
+  });
+  lines.push('    </edges>');
+  lines.push('  </graph>');
+  lines.push('</gexf>');
+  lines.push('');
+  return lines.join('\n');
+}
+
+function utf8BomCsvBytes(csvText) {
+  const enc = new TextEncoder();
+  const body = enc.encode(csvText);
+  const bytes = new Uint8Array(3 + body.length);
+  bytes.set([0xef, 0xbb, 0xbf], 0);
+  bytes.set(body, 3);
+  return bytes;
+}
+
+async function exportGraph() {
+  if (state.running) return;
+  if (!state.rows.length) {
+    el.exportInfo.textContent = 'Nothing to export yet.';
+    return;
+  }
+  const hasTg = state.rows.some((r) => rowVal(r, 'tg:channel'));
+  if (!hasTg) {
+    el.exportInfo.textContent = 'Graph export needs Telegram-mode rows (tg:channel column). Capture a t.me/s/… page first.';
+    return;
+  }
+  if (state.isPreview) {
+    state.isPreview = false;
+    state.stopReason = state.stopReason || 'Single page extract';
+    if (!state.lastSettings) state.lastSettings = readSettings(document.querySelector('input[name="mode"]:checked').value);
+  }
+
+  const defang = el.chkDefang.checked;
+  const anonymize = el.chkAnonHandles.checked;
+  const { nodeRows, edgeRows, accountKey } = buildGraph({ defang, anonymize });
+  if (!nodeRows.length) {
+    el.exportInfo.textContent = 'No graph nodes could be built from the captured rows.';
+    return;
+  }
+
+  const base = baseFileName() + '_graph';
+  const enc = new TextEncoder();
+  const nodeCols = ['Id', 'Label', 'type', 'posts'];
+  const edgeCols = ['Source', 'Target', 'Type', 'edge_type', 'Weight', 'first_seen', 'last_seen', 'evidence'];
+  const nodesBytes = utf8BomCsvBytes(buildCsvFromObjects(nodeRows, nodeCols));
+  const edgesBytes = utf8BomCsvBytes(buildCsvFromObjects(edgeRows, edgeCols));
+  const gexfText = buildGexf(nodeRows, edgeRows);
+  const gexfBytes = enc.encode(gexfText);
+
+  const files = [
+    { file_name: base + '_nodes.csv', format: 'csv', bytes: nodesBytes, sha256_covers: 'exact file bytes, including the 3-byte UTF-8 BOM' },
+    { file_name: base + '_edges.csv', format: 'csv', bytes: edgesBytes, sha256_covers: 'exact file bytes, including the 3-byte UTF-8 BOM' },
+    { file_name: base + '.gexf', format: 'gexf', bytes: gexfBytes, sha256_covers: 'exact file bytes' },
+  ];
+
+  let keyBytes = null;
+  if (anonymize && accountKey.length) {
+    keyBytes = enc.encode(JSON.stringify({
+      note: 'PRIVATE mapping of anonymized Account labels back to Telegram handles. Keep offline.',
+      generated_utc: new Date().toISOString(),
+      accounts: accountKey,
+    }, null, 2) + '\n');
+    files.push({
+      file_name: base + '_account_key.json',
+      format: 'json',
+      bytes: keyBytes,
+      sha256_covers: 'exact file bytes',
+      private: true,
+    });
+  }
+
+  const exported = [];
+  for (const f of files) {
+    exported.push({
+      file_name: f.file_name,
+      format: f.format,
+      size_bytes: f.bytes.length,
+      sha256: await sha256Hex(f.bytes),
+      sha256_covers: f.sha256_covers,
+      private: !!f.private,
+    });
+  }
+
+  const log = {
+    tool_name: TOOL_NAME,
+    tool_version: TOOL_VERSION,
+    log_generated_utc: new Date().toISOString(),
+    start_url: state.startUrl || state.pageUrl,
+    case_note: el.caseNote.value,
+    crawl_settings: state.lastSettings,
+    page_meta: state.pageMeta,
+    pages_visited: state.pages,
+    total_rows_exported: state.rows.length,
+    stop_reason: state.stopReason || 'Not crawled (single page)',
+    export_kind: 'graph',
+    graph_options: {
+      defang_domains: defang,
+      anonymize_non_channel_handles: anonymize,
+      node_count: nodeRows.length,
+      edge_count: edgeRows.length,
+    },
+    exported_files: exported,
+  };
+
+  // Stagger downloads so Chrome does not coalesce them.
+  const mimeFor = (fmt) =>
+    fmt === 'csv' ? 'text/csv;charset=utf-8'
+      : fmt === 'gexf' ? 'application/xml'
+        : 'application/json';
+  for (let i = 0; i < files.length; i++) {
+    if (i) await sleep(450);
+    saveBytes(files[i].bytes, files[i].file_name, mimeFor(files[i].format));
+  }
+  await sleep(450);
+  saveBytes(enc.encode(JSON.stringify(log, null, 2) + '\n'), base + '_log.json', 'application/json');
+
+  state.dirty = false;
+  el.exportInfo.textContent =
+    'Saved graph: ' + nodeRows.length + ' nodes, ' + edgeRows.length + ' edges (' +
+    files.map((f) => f.file_name).join(', ') + ', ' + base + '_log.json).';
+}
+
+// =============================================================================
 // Wiring
 // =============================================================================
 
@@ -850,12 +1225,16 @@ function init() {
   } catch (_) { /* unsupported */ }
 
   el.target.textContent = state.pageUrl.slice(0, 120);
-  // Virtualized feeds (X) need screen-sized scroll steps, or posts get skipped.
+  // Site-specific crawl defaults.
   try {
     const u = new URL(state.pageUrl);
     if (/(^|\.)(x|twitter)\.com$/i.test(u.hostname)) {
+      // Virtualized feeds need screen-sized scroll steps, or posts get skipped.
       el.scrollStyle.value = 'viewport';
       document.querySelector('input[name="mode"][value="down"]').checked = true;
+    } else if (/(^|\.)(t\.me|telegram\.me)$/i.test(u.hostname) && /^\/s\//i.test(u.pathname)) {
+      // Public channel previews load older posts above the fold.
+      document.querySelector('input[name="mode"][value="up"]').checked = true;
     }
   } catch (_) { /* unsupported URL, handled below */ }
 
@@ -883,6 +1262,7 @@ function init() {
   });
   el.btnCsv.addEventListener('click', () => exportFile('csv'));
   el.btnJson.addEventListener('click', () => exportFile('json'));
+  el.btnGraph.addEventListener('click', () => exportGraph());
   el.btnCopy.addEventListener('click', copyToClipboard);
   el.btnClear.addEventListener('click', () => {
     if (!state.rows.length || confirm('Discard all collected rows? This cannot be undone.')) {

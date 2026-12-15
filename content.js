@@ -57,6 +57,11 @@
   ]);
   const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'tel:']);
 
+  // Site adapters are selected from the open tab's location only (no network).
+  const IS_X_SITE = /(^|\.)(x|twitter)\.com$/i.test(location.hostname);
+  const IS_TG_HOST = /(^|\.)(t\.me|telegram\.me)$/i.test(location.hostname);
+  const IS_TG_PREVIEW = IS_TG_HOST && /^\/s\/[^/]+/i.test(location.pathname);
+
   const collapse = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   const clip = (s) => (s.length > MAX_CELL_LENGTH ? s.slice(0, MAX_CELL_LENGTH) : s);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -237,7 +242,10 @@
     const viewportArea = Math.max(1, innerWidth * innerHeight);
     const areaFactor = 0.6 + 0.4 * Math.min(1, (rect.width * rect.height) / (viewportArea * 0.25));
     const linkFactor = avgLinks >= 1 ? 1.15 : 1;
-    const tableBonus = c.kind === 'table' ? 1.2 : c.kind === 'x-timeline' ? 4 : 1;
+    const tableBonus =
+      c.kind === 'table' ? 1.2
+        : c.kind === 'x-timeline' || c.kind === 'tg-timeline' ? 4
+          : 1;
 
     return (
       10 * Math.log2(c.items.length + 1) * uniformity * similarity * contentFactor *
@@ -367,6 +375,27 @@
       }
     }
 
+    // --- Telegram public channel previews (t.me/s/<channel>) ----------------
+    if (IS_TG_PREVIEW) {
+      const posts = Array.from(body.querySelectorAll('.tgme_widget_message.js-widget_message[data-post]'));
+      if (posts.length >= 1) {
+        const container =
+          body.querySelector('.tgme_channel_history.js-message_history') ||
+          posts[0].closest('.tgme_channel_history') ||
+          posts[0].parentElement;
+        if (container) {
+          found.push({
+            container,
+            items: posts.length > MAX_ITEMS ? posts.slice(0, MAX_ITEMS) : posts,
+            kind: 'tg-timeline',
+            itemSig: 'TG_POST',
+            childCount: posts.length,
+            hints: [],
+          });
+        }
+      }
+    }
+
     // --- Score, de-duplicate by signature, rank ---------------------------
     const bySig = new Map();
     for (const c of found) {
@@ -446,10 +475,11 @@
 
   // `volatile` columns (like / view counts) change between sightings of the same
   // item, so the window leaves them out of the dedupe fingerprint.
-  function put(col, key, kind, value, hint, volatile) {
+  // Pass force=true to register a fixed-schema empty cell (Telegram / X adapters).
+  function put(col, key, kind, value, hint, volatile, force) {
     if (col.count >= MAX_FIELDS_PER_ITEM) return;
-    if (value === '' || value == null) return;
-    col.vals[key] = clip(value);
+    if (!force && (value === '' || value == null)) return;
+    col.vals[key] = clip(value == null ? '' : value);
     col.meta.push({ key, kind, hint: hint || '', volatile: !!volatile });
     col.count++;
   }
@@ -532,7 +562,6 @@
   // (posts leave the DOM when scrolled away), so we read the stable data-testid
   // attributes instead of structural paths.
   // ---------------------------------------------------------------------------
-  const IS_X_SITE = /(^|\.)(x|twitter)\.com$/i.test(location.hostname);
 
   /** Text of an element with emoji <img alt> restored and <br> as a space. */
   function textWithAlt(root) {
@@ -605,20 +634,257 @@
     return col;
   }
 
+  // ---------------------------------------------------------------------------
+  // Telegram public channel preview adapter (https://t.me/s/<channel>).
+  // Reads only the open DOM. Never joins, clicks Join, or loads older pages
+  // except via the user-driven Infinite scroll up crawl.
+  // ---------------------------------------------------------------------------
+
+  /** Channel handle for the open /s/<channel> page (lowercased, no @). */
+  function telegramPageHandle() {
+    const m = location.pathname.match(/^\/s\/([A-Za-z0-9_]+)/i);
+    if (m) return m[1].toLowerCase();
+    const fromMain = document.querySelector('.tgme_main[data-url]');
+    if (fromMain) {
+      const u = (fromMain.getAttribute('data-url') || '').replace(/^\/+/, '');
+      if (/^[A-Za-z0-9_]+$/.test(u)) return u.toLowerCase();
+    }
+    return '';
+  }
+
+  /** Channel header metadata for the collection log (not per-row). */
+  function telegramChannelMeta() {
+    const handle = telegramPageHandle();
+    const titleEl = document.querySelector('.tgme_channel_info_header_title') ||
+      document.querySelector('.tgme_header_title');
+    const descEl = document.querySelector('.tgme_channel_info_description');
+    let subscribers = '';
+    for (const c of document.querySelectorAll('.tgme_channel_info_counter')) {
+      const type = collapse((c.querySelector('.counter_type') || {}).textContent || '');
+      if (/subscriber/i.test(type)) {
+        subscribers = collapse((c.querySelector('.counter_value') || {}).textContent || '');
+        break;
+      }
+    }
+    if (!subscribers) {
+      const hdr = document.querySelector('.tgme_header_counter');
+      if (hdr) {
+        const t = collapse(hdr.textContent);
+        const m = t.match(/^(.+?)\s+subscribers?/i);
+        if (m) subscribers = m[1];
+      }
+    }
+    const out = {};
+    if (handle) out.channel = handle;
+    if (titleEl) out.title = collapse(titleEl.textContent);
+    if (descEl) out.description = collapse(descEl.textContent);
+    if (subscribers) out.subscribers = subscribers;
+    return out;
+  }
+
+  /**
+   * Parse a t.me / telegram.me URL into { handle, postId, isBot, isStart }.
+   * Returns null for joinchat/addstickers/share/login/etc. and for post-only
+   * links back to the same channel when only a numeric path segment is present
+   * without a handle (should not happen with absolute URLs).
+   */
+  function parseTelegramHref(href) {
+    const u = safeUrl(href);
+    if (!u) return null;
+    let url;
+    try { url = new URL(u); } catch (_) { return null; }
+    if (!/(^|\.)(t\.me|telegram\.me)$/i.test(url.hostname)) return null;
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (!parts.length) return null;
+    const head = parts[0].toLowerCase();
+    // Skip non-username first path segments (preview pages, invite links, etc.).
+    if (/^(s|joinchat|addstickers|share|proxy|socks|iv|login|setlanguage|c)$/.test(head)) return null;
+    // Usernames: letter + 3+ letter/digit/_ (Telegram's public minimum is usually 5 chars).
+    if (!/^[A-Za-z][A-Za-z0-9_]{3,}$/.test(parts[0])) return null;
+    const handle = parts[0];
+    const postId = parts.length >= 2 && /^\d+$/.test(parts[1]) ? parts[1] : '';
+    const isBot = /bot$/i.test(handle) || url.searchParams.has('start') || url.searchParams.has('startapp');
+    return { handle, handleKey: handle.toLowerCase(), postId, isBot, url: u };
+  }
+
+  /** Rough registrable host: strip leading www., keep last 2 labels (3 for known multi-part TLDs). */
+  function registrableHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!host || host === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return host;
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return host;
+    const multi = new Set([
+      'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.jp', 'com.au', 'net.au', 'org.au',
+      'co.nz', 'com.br', 'com.mx', 'co.in', 'com.tr', 'com.cn', 'com.tw', 'co.kr',
+    ]);
+    const last2 = parts.slice(-2).join('.');
+    if (multi.has(last2) && parts.length >= 3) return parts.slice(-3).join('.');
+    return last2;
+  }
+
+  function joinUnique(list) {
+    return list.join('; ');
+  }
+
+  function extractTelegramPost(msgEl) {
+    const col = makeCollector();
+    const pageHandle = telegramPageHandle();
+    const dataPost = msgEl.getAttribute('data-post') || '';
+    const postParts = dataPost.split('/');
+    const channel = (postParts[0] || pageHandle || '').toLowerCase();
+    const postId = postParts[1] || '';
+
+    const dateA = msgEl.querySelector('a.tgme_widget_message_date[href]');
+    const timeEl = dateA ? dateA.querySelector('time') : msgEl.querySelector('time[datetime]');
+    const postUrl = dateA ? safeUrl(dateA.href) : (channel && postId ? 'https://t.me/' + channel + '/' + postId : '');
+
+    // Message body: prefer .js-message_text that is not a reply quote.
+    let textEl = null;
+    for (const t of msgEl.querySelectorAll('.tgme_widget_message_text.js-message_text')) {
+      if (t.classList.contains('js-message_reply_text')) continue;
+      if (t.closest('.tgme_widget_message_reply')) continue;
+      textEl = t;
+      break;
+    }
+    if (!textEl) textEl = msgEl.querySelector('.media_supported_cont .tgme_widget_message_text');
+
+    const text = textEl ? textWithAlt(textEl) : '';
+
+    // Forwarded-from header
+    let forwarded = '';
+    const fwdName = msgEl.querySelector('.tgme_widget_message_forwarded_from_name');
+    if (fwdName) {
+      const fwdUrl = fwdName.getAttribute('href') ? safeUrl(fwdName.href) : '';
+      const fwdText = collapse(fwdName.textContent);
+      const parsed = fwdUrl ? parseTelegramHref(fwdUrl) : null;
+      if (parsed) {
+        forwarded = '@' + parsed.handle + (fwdUrl ? ' ' + fwdUrl.split('?')[0] : '');
+      } else if (fwdText || fwdUrl) {
+        forwarded = [fwdText, fwdUrl].filter(Boolean).join(' ');
+      } else {
+        forwarded = '(forwarded, source unresolved)';
+      }
+    } else if (msgEl.querySelector('.tgme_widget_message_forwarded_from')) {
+      forwarded = '(forwarded, source unresolved)';
+    }
+
+    const mentions = [];
+    const mentionSeen = new Set();
+    const bots = [];
+    const botSeen = new Set();
+    const domains = [];
+    const domainSeen = new Set();
+    const links = [];
+    const linkSeen = new Set();
+
+    const considerHandle = (handle, isBot) => {
+      const key = handle.toLowerCase();
+      if (!key || key === channel) return;
+      if (isBot || /bot$/i.test(handle)) {
+        if (!botSeen.has(key)) {
+          botSeen.add(key);
+          bots.push('@' + handle);
+        }
+        return;
+      }
+      if (!mentionSeen.has(key)) {
+        mentionSeen.add(key);
+        mentions.push('@' + handle);
+      }
+    };
+
+    // Scan the bubble (text + link previews), not chrome / reply quotes / date links.
+    const bubble = msgEl.querySelector('.tgme_widget_message_bubble') || msgEl;
+    for (const a of bubble.querySelectorAll('a[href]')) {
+      if (a.closest(
+        '.tgme_widget_message_footer, .tgme_widget_message_user, .tgme_widget_message_author, ' +
+        '.tgme_widget_message_forwarded_from, .tgme_widget_message_reply, .tgme_widget_message_date'
+      )) continue;
+      const href = safeUrl(a.href);
+      if (!href) continue;
+      let url;
+      try { url = new URL(href); } catch (_) { continue; }
+
+      if (/(^|\.)(t\.me|telegram\.me)$/i.test(url.hostname)) {
+        const parsed = parseTelegramHref(href);
+        if (!parsed) continue;
+        // Same-channel post deep links are not "mentions" of another entity.
+        if (parsed.handleKey === channel && parsed.postId) continue;
+        considerHandle(parsed.handle, parsed.isBot);
+        continue;
+      }
+
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        if (!linkSeen.has(href)) {
+          linkSeen.add(href);
+          links.push(href);
+        }
+        const host = registrableHost(url.hostname);
+        if (host && !domainSeen.has(host)) {
+          domainSeen.add(host);
+          domains.push(host);
+        }
+      } else if (url.protocol === 'mailto:' || url.protocol === 'tel:') {
+        if (!linkSeen.has(href)) {
+          linkSeen.add(href);
+          links.push(href);
+        }
+      }
+    }
+
+    // Bare @handles in text (emoji <b> wrappers already expanded by textWithAlt)
+    const bare = text.match(/@([A-Za-z][A-Za-z0-9_]{3,})/g) || [];
+    for (const raw of bare) {
+      const handle = raw.slice(1);
+      considerHandle(handle, /bot$/i.test(handle));
+    }
+
+    const viewsEl = msgEl.querySelector('.tgme_widget_message_views');
+    const views = viewsEl ? collapse(viewsEl.textContent) : '';
+
+    put(col, 'tg:channel', 'text', channel ? '@' + channel : '', 'channel', false, true);
+    put(col, 'tg:post_id', 'text', postId, 'post_id', false, true);
+    put(col, 'tg:post_url', 'link', postUrl, 'post_url', false, true);
+    put(col, 'tg:posted_at', 'text', timeEl ? collapse(timeEl.getAttribute('datetime') || '') : '', 'posted_at', false, true);
+    put(col, 'tg:text', 'text', text, 'text', false, true);
+    put(col, 'tg:forwarded_from', 'text', forwarded, 'forwarded_from', false, true);
+    put(col, 'tg:mentions', 'text', joinUnique(mentions), 'mentions', false, true);
+    put(col, 'tg:bots', 'text', joinUnique(bots), 'bots', false, true);
+    put(col, 'tg:domains', 'text', joinUnique(domains), 'domains', false, true);
+    put(col, 'tg:links', 'link', joinUnique(links), 'links', false, true);
+    put(col, 'tg:views', 'text', views, 'views', true, true);
+    return col;
+  }
+
   function handleExtract(msg) {
     const { cand, index, matched } = resolveCandidate(msg.sig || state.sig);
-    if (!cand) return { ok: true, matched: false, reason: 'no repeating structure found', rows: [], columns: [] };
+    if (!cand) {
+      return {
+        ok: true,
+        matched: false,
+        reason: 'no repeating structure found',
+        rows: [],
+        columns: [],
+        page_meta: IS_TG_PREVIEW ? telegramChannelMeta() : null,
+      };
+    }
     highlightActive(false);
 
     const columns = new Map(); // key -> {key, kind, hint}  (insertion order = column order)
     const rows = [];
     for (const item of cand.items) {
-      if (!item.isConnected || !isRendered(item)) continue;
+      if (!item.isConnected) continue;
+      // Telegram preview posts stay in the DOM (unlike X). Skip the visibility
+      // check so a CSS-less local fixture still extracts; still require layout
+      // for generic/X candidates so hidden chrome is ignored.
+      if (cand.kind !== 'tg-timeline' && !isRendered(item)) continue;
       const col = cand.kind === 'table'
         ? extractTableRow(item, cand.hints)
         : cand.kind === 'x-timeline'
           ? extractTweet(item)
-          : extractGenericItem(item);
+          : cand.kind === 'tg-timeline'
+            ? extractTelegramPost(item)
+            : extractGenericItem(item);
       if (!col.meta.length) continue;
       for (const m of col.meta) if (!columns.has(m.key)) columns.set(m.key, m);
       rows.push(col.vals);
@@ -632,6 +898,7 @@
       itemCount: cand.items.length,
       columns: Array.from(columns.values()),
       rows,
+      page_meta: cand.kind === 'tg-timeline' || IS_TG_PREVIEW ? telegramChannelMeta() : null,
     };
   }
 

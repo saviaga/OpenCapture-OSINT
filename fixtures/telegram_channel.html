@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Fixture Channel – Telegram</title>
+  <!-- Local fixture mirroring t.me/s/<channel> widget markup for manual/automated tests.
+       No remote scripts or styles. Open via a local http server (file:// is fine for DOM checks). -->
+</head>
+<body class="widget_frame_base tgme_webpreview tme_mode">
+  <header class="tgme_header">
+    <div class="tgme_container">
+      <div class="tgme_header_right_column">
+        <section class="tgme_right_column">
+          <div class="tgme_channel_info">
+            <div class="tgme_channel_info_header">
+              <div class="tgme_channel_info_header_title_wrap">
+                <div class="tgme_channel_info_header_title"><span dir="auto">Fixture Channel</span></div>
+              </div>
+              <div class="tgme_channel_info_header_username"><a href="https://t.me/fixture_channel">@fixture_channel</a></div>
+            </div>
+            <div class="tgme_channel_info_counters">
+              <div class="tgme_channel_info_counter"><span class="counter_value">12.3K</span> <span class="counter_type">subscribers</span></div>
+              <div class="tgme_channel_info_counter"><span class="counter_value">4</span> <span class="counter_type">links</span></div>
+            </div>
+            <div class="tgme_channel_info_description">Local-only fixture used by OpenCapture-OSINT tests. Not a real Telegram channel.</div>
+          </div>
+        </section>
+      </div>
+      <div class="tgme_header_info">
+        <a class="tgme_header_link" href="https://t.me/fixture_channel">
+          <div class="tgme_header_title_wrap">
+            <div class="tgme_header_title"><span dir="auto">Fixture Channel</span></div>
+          </div>
+          <div class="tgme_header_counter">12.3K subscribers</div>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="tgme_main" data-url="/fixture_channel">
+    <div class="tgme_container">
+      <section class="tgme_channel_history js-message_history">
+
+        <!-- Original post with external link, channel mention, and a bot deep-link -->
+        <div class="tgme_widget_message_wrap js-widget_message_wrap">
+          <div class="tgme_widget_message text_not_supported_wrap js-widget_message"
+               data-post="fixture_channel/101"
+               data-view="fixture">
+            <div class="tgme_widget_message_user">
+              <a href="https://t.me/fixture_channel"><i class="tgme_widget_message_user_photo"></i></a>
+            </div>
+            <div class="tgme_widget_message_bubble">
+              <div class="tgme_widget_message_author accent_color">
+                <a class="tgme_widget_message_owner_name" href="https://t.me/fixture_channel">
+                  <span dir="auto">Fixture Channel</span>
+                </a>
+              </div>
+              <div class="tgme_widget_message_text js-message_text" dir="auto">
+                Read the report at
+                <a href="https://www.example.com/report?id=1" target="_blank" rel="noopener">https://www.example.com/report?id=1</a>
+                and follow <a href="https://t.me/allied_news" target="_blank">@allied_news</a>.
+                Tip the archive via <a href="https://t.me/ArchiveHelperBot?start=case42" target="_blank">@ArchiveHelperBot</a>.
+                Also see <a href="https://telegram.me/side_group" target="_blank">t.me/side_group</a>
+                and a person <a href="https://t.me/alice_osint" target="_blank">@alice_osint</a>.
+              </div>
+              <div class="tgme_widget_message_footer compact js-message_footer">
+                <div class="tgme_widget_message_info short js-message_info">
+                  <span class="tgme_widget_message_views">1.2K</span><span class="copyonly"> views</span>
+                  <span class="tgme_widget_message_meta">
+                    <a class="tgme_widget_message_date" href="https://t.me/fixture_channel/101">
+                      <time datetime="2026-03-01T12:00:00+00:00" class="time">12:00</time>
+                    </a>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Forwarded post -->
+        <div class="tgme_widget_message_wrap js-widget_message_wrap">
+          <div class="tgme_widget_message text_not_supported_wrap js-widget_message"
+               data-post="fixture_channel/102"
+               data-view="fixture">
+            <div class="tgme_widget_message_user">
+              <a href="https://t.me/fixture_channel"><i class="tgme_widget_message_user_photo"></i></a>
+            </div>
+            <div class="tgme_widget_message_bubble">
+              <div class="tgme_widget_message_forwarded_from accent_color">
+                Forwarded from
+                <a class="tgme_widget_message_forwarded_from_name" href="https://t.me/source_channel/55">
+                  <span dir="auto">Source Channel</span>
+                </a>
+              </div>
+              <div class="tgme_widget_message_author accent_color">
+                <a class="tgme_widget_message_owner_name" href="https://t.me/fixture_channel">
+                  <span dir="auto">Fixture Channel</span>
+                </a>
+              </div>
+              <div class="tgme_widget_message_text js-message_text" dir="auto">
+                Breaking: see <a href="https://news.example.org/story" target="_blank" rel="noopener">https://news.example.org/story</a>
+                and ping <a href="https://t.me/AlertBot" target="_blank">@AlertBot</a>.
+              </div>
+              <div class="tgme_widget_message_footer compact js-message_footer">
+                <div class="tgme_widget_message_info short js-message_info">
+                  <span class="tgme_widget_message_views">900</span><span class="copyonly"> views</span>
+                  <span class="tgme_widget_message_meta">
+                    <a class="tgme_widget_message_date" href="https://t.me/fixture_channel/102">
+                      <time datetime="2026-03-02T09:30:00+00:00" class="time">09:30</time>
+                    </a>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Post with only a same-channel self link and a mailto (mailto should be kept as link but not as domain) -->
+        <div class="tgme_widget_message_wrap js-widget_message_wrap">
+          <div class="tgme_widget_message text_not_supported_wrap js-widget_message"
+               data-post="fixture_channel/103"
+               data-view="fixture">
+            <div class="tgme_widget_message_user">
+              <a href="https://t.me/fixture_channel"><i class="tgme_widget_message_user_photo"></i></a>
+            </div>
+            <div class="tgme_widget_message_bubble">
+              <div class="tgme_widget_message_author accent_color">
+                <a class="tgme_widget_message_owner_name" href="https://t.me/fixture_channel">
+                  <span dir="auto">Fixture Channel</span>
+                </a>
+              </div>
+              <div class="tgme_widget_message_text js-message_text" dir="auto">
+                Earlier thread: <a href="https://t.me/fixture_channel/101" target="_blank">1</a>.
+                Contact <a href="mailto:tips@example.com">tips@example.com</a>.
+              </div>
+              <div class="tgme_widget_message_footer compact js-message_footer">
+                <div class="tgme_widget_message_info short js-message_info">
+                  <span class="tgme_widget_message_views">100</span><span class="copyonly"> views</span>
+                  <span class="tgme_widget_message_meta">
+                    <a class="tgme_widget_message_date" href="https://t.me/fixture_channel/103">
+                      <time datetime="2026-03-03T18:15:00+00:00" class="time">18:15</time>
+                    </a>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Service / date divider style node without data-post should be ignored by the adapter -->
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message service_message">1 March 2026</div>
+        </div>
+
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -52,6 +52,8 @@ main {
 .row.fields label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .row.fields input { width: 96px; }
 .row.radios label, .check { display: flex; align-items: center; gap: 6px; }
+.row.graph-export { align-items: flex-start; }
+.row.graph-export .check { max-width: 420px; }
 .grow { flex: 1 1 280px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .grow input { width: 100%; }
 

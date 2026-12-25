@@ -17,6 +17,8 @@ See [SECURITY.md](SECURITY.md) for the threat model and [LICENSE](LICENSE) (MIT)
 | `background.js` | Service worker: opens the window, assists injection/focus, best-effort re-inject after navigation |
 | `content.js` | Runs in the page (isolated world): detection, red outline, Next picker, extraction, scrolling |
 | `window.html` / `window.js` / `window.css` | The capture window: preview, column controls, crawl control, exports (talks to the tab directly) |
+| `fixtures/telegram_channel.html` | Local `t.me/s/…` markup fixture for Telegram mode / graph checks |
+| `scripts/verify-telegram-fixture.mjs` | Offline DOM check of the fixture (optional; needs `jsdom`) |
 | `icons/` | Toolbar icons |
 | `tests/` | Node unit tests for CSV neutralization, dedupe, hashing, log schema |
 
@@ -52,11 +54,49 @@ The extension does **not** request `tabs`, `storage`, `downloads`, `clipboardRea
    - **Infinite scroll up**: scrolls up, for feeds that load older items at the top such as `t.me/s/<channel>`.
 4. **Set crawl controls.** Defaults: random delay 1.5–3.0 s between pages, max 50 pages, stop after 3 consecutive pages with no new rows. Optionally set **Dedupe by** to a single column (for example a permalink). Add a **case note**.
 5. **Start crawl** (or **Extract this page only**). Stop at any time with **Stop**. The exact stop reason is recorded.
-6. **Export.** CSV (UTF-8 with BOM), JSON, or copy to clipboard. CSV and JSON exports also save `<name>.<ext>.log.json`.
+6. **Export.** CSV (UTF-8 with BOM), JSON, copy to clipboard, or **Export graph** (Gephi Lite). CSV, JSON and graph exports also save a companion `.log.json` with SHA-256 hashes.
 
 ### X (Twitter) timelines
 
 On `x.com` / `twitter.com` the extension recognizes posts (`article[data-testid="tweet"]`) and produces fixed columns: `author`, `handle`, `text`, `posted_at`, `post_url`, `post_id`, `quoted_text`, `context`, `links`, `media_urls`, `replies`, `reposts`, `likes`, `views`. Use a profile, search or list page while logged in, choose **Infinite scroll down**, and keep **Scroll style = Screen-sized steps** (selected automatically on X). X removes off-screen posts from the page, so jumping straight to the bottom would skip posts. Engagement counts change between sightings, so they are left out of the dedupe fingerprint (a post is kept once, with the counts from the first sighting). X rate-limits fast scrolling: keep the delay at 1.5 s or more. Using X data is subject to X's terms and your legal context.
+
+### Telegram public channel previews
+
+On `https://t.me/s/<channel>` (or `telegram.me`) the extension recognizes posts (`.tgme_widget_message[data-post]`) and produces fixed columns:
+
+| Column | Contents |
+|---|---|
+| `channel` | Page channel handle (`@name`) |
+| `post_id` | Numeric id from `data-post` |
+| `post_url` | Canonical `https://t.me/<channel>/<id>` |
+| `posted_at` | `<time datetime>` when present |
+| `text` | Post body (emoji `<img alt>` / `<br>` normalized) |
+| `forwarded_from` | Source `@handle` and URL when the post is a forward; `(forwarded, source unresolved)` if the header is empty |
+| `mentions` | Other `@handles` / `t.me/<handle>` targets (not bots, not the page channel), deduped, separated by `; ` |
+| `bots` | Handles ending in `bot`, or `t.me/…?start=` / `?startapp` links |
+| `domains` | Registrable host of each external `http(s)` link (not `t.me` / `telegram.me`) |
+| `links` | Full external URLs (`http`/`https`/`mailto`/`tel`) |
+| `views` | View count when shown (volatile; excluded from dedupe) |
+
+**Infinite scroll up** is selected automatically on these pages (older posts load above). Channel title, description and subscriber count are stored in the collection log as `page_meta` when available. The extension never clicks Join, never follows bots, and never calls Telegram APIs — it only reads the DOM of the tab you opened. Using Telegram data is subject to Telegram's terms and your legal context.
+
+Offline check: open `fixtures/telegram_channel.html` in a tab via a local static server (or run `node scripts/verify-telegram-fixture.mjs` after `npm install jsdom --no-save`).
+
+### Export graph (Gephi Lite)
+
+From rows captured in Telegram mode, **Export graph** builds:
+
+- `<name>_graph_nodes.csv` — `Id`, `Label`, `type` (`telegram_channel` / `telegram_bot` / `telegram_handle` / `domain`), `posts`
+- `<name>_graph_edges.csv` — `Source`, `Target`, `Type` (`Directed`), `edge_type` (`forwarded_from` / `mentions` / `links_domain` / `links_bot`), `Weight` (post count), `first_seen`, `last_seen`, `evidence` (sample post URLs)
+- `<name>_graph.gexf` — same graph as GEXF 1.3 for tools that prefer a single file
+- `<name>_graph.graph.log.json` — provenance log with SHA-256 of **each** exported file
+
+Options:
+
+- **Defang domain labels** — `example.com` → `example[.]com` in the Label column (Ids stay plain for stable joins).
+- **Anonymize non-channel handles** — `telegram_handle` nodes become `Account A`, `Account B`, … and a private `<name>_graph_account_key.json` maps aliases back to `@handles`. Channel, bot and domain nodes are unchanged.
+
+**Import into [Gephi Lite](https://gephi.org/gephi-lite/):** File → Import → import `*_nodes.csv` (node list; mark `Id` as id, `Label` as label) then `*_edges.csv` (edge list; `Source` / `Target`; directed). Or open the `.gexf`. Set edge weight to `Weight` and use `edge_type` / `type` for filters or appearance.
 
 ### Deduplication
 
@@ -68,7 +108,7 @@ Cells whose first character is tab or CR, or whose first non-whitespace characte
 
 ### Collection log (`<name>.<ext>.log.json`)
 
-Contains `tool_name`, `tool_version`, `start_url`, `case_note`, `crawl_settings` (including dedupe configuration), `pages_visited` (URL, row count, new-row count, UTC timestamp for each page), `total_rows_exported`, `stop_reason`, `dedupe` (`rule`, `excluded_columns`, `re_sightings`), `csv_neutralized_cells`, and the SHA-256 of the exact exported file bytes (the CSV hash includes the UTF-8 BOM).
+Contains `tool_name`, `tool_version`, `start_url`, `case_note`, `crawl_settings` (including dedupe configuration), optional `page_meta` (Telegram channel header), `pages_visited` (URL, row count, new-row count, UTC timestamp for each page), `total_rows_exported`, `stop_reason`, `dedupe` (`rule`, `excluded_columns`, `re_sightings`), `csv_neutralized_cells`, and the SHA-256 of the exact exported file bytes (the CSV hash includes the UTF-8 BOM). Graph exports list a SHA-256 for each artifact in `exported_files`.
 
 Chrome may ask once to "allow multiple downloads" because each export saves two files. Allow it.
 
@@ -105,13 +145,15 @@ Recommendations:
 
 ## Verification
 
-Verified locally (2026-12-11):
+Verified locally (2026-12-25), after merging Telegram capture / graph export from `main`:
 
 - Unit tests in `tests/unit.mjs` cover CSV neutralization (including plain-number exemption), same-page vs cross-page dedupe, canonical JSON fingerprints (no control-char join), C0 stripping in `collapse`, SHA-256 of CSV bytes including UTF-8 BOM, and companion log schema fields (`dedupe`, `re_sightings`, `csv_neutralized_cells`, `<base>.<ext>.log.json` naming).
 - Privacy greps: no `fetch` / `XMLHttpRequest` / `WebSocket` / `sendBeacon` in extension JS; no `innerHTML` assignment of scraped data in `window.js`; CSP includes `connect-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`.
 - Content-script guard uses `=== true` (DOM-clobber resistant). Next auto-detect skips controls inside list *items*, not the whole container. Capture window talks to the tab directly with one retry on channel close for idempotent commands.
 
 Run tests: `node tests/unit.mjs`
+
+Optional Telegram fixture check (needs `jsdom`): `node scripts/verify-telegram-fixture.mjs`
 
 ## Troubleshooting
 

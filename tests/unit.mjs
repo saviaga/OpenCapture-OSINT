@@ -292,6 +292,15 @@ test('LICENSE and docs exist', () => {
   assert.ok(sec.includes('clobbered DOM id'));
 });
 
+test('merge keeps Telegram adapter and graph log naming', () => {
+  const content = readFileSync(join(root, 'content.js'), 'utf8');
+  assert.ok(content.includes('IS_TG_PREVIEW'));
+  assert.ok(content.includes('extractTelegramPost'));
+  const win = readFileSync(join(root, 'window.js'), 'utf8');
+  assert.ok(win.includes("base + '.graph.log.json'"));
+  assert.ok(win.includes('page_meta: state.pageMeta'));
+});
+
 console.log('\n' + passed + ' tests passed');
 if (process.exitCode) {
   console.error('Some tests failed');
